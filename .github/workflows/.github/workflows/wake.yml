@@ -1,0 +1,12 @@
+name: zahma wake
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch: {}
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    steps:
+      - name: ping zahma hub
+        run: |
+          curl -sS -m 40 "https://zahma-hub.deal20.workers.dev/wake" -H "x-zahma-key: ${{ secrets.ZAHMA_HUB_KEY }}"
