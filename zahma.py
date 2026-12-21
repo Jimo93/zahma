@@ -447,19 +447,30 @@ def upcoming_wakes(cfg, now=None, count=6):
     return sorted(set(out))[:count]
 
 
+_MEM = {}
+_MEM_LOCK = threading.Lock()
+
+
 def load_json(p, default):
     slot = _slot(p)
+    with _MEM_LOCK:
+        if slot in _MEM:
+            return _MEM[slot]
     if HUB:
         try:
-            data = _hub_get()
+            data = _hub_get(force=True)
             if isinstance(data, dict) and isinstance(data.get(slot), (dict, list)):
+                with _MEM_LOCK:
+                    _MEM[slot] = data[slot]
                 return data[slot]
-            return default
         except Exception:
             pass
     try:
         with open(p, "r", encoding="utf-8") as f:
-            return json.load(f)
+            v = json.load(f)
+        with _MEM_LOCK:
+            _MEM[slot] = v
+        return v
     except Exception:
         return default
 
@@ -472,6 +483,8 @@ def save_json(p, obj):
             obj["wakes"] = upcoming_wakes(obj)
         except Exception:
             pass
+    with _MEM_LOCK:
+        _MEM[slot] = obj
     if HUB:
         try:
             _hub_put({slot: obj})
