@@ -406,6 +406,9 @@ def _hub_get(force=False):
     return data
 
 
+_LAST_ERR = {"put": "", "get": ""}
+
+
 def _hub_put(payload):
     if not HUB:
         return False
@@ -413,8 +416,12 @@ def _hub_put(payload):
     req = urllib.request.Request(HUB + "/state", data=body, method="POST",
                                  headers={"x-zahma-key": HUB_KEY,
                                           "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=8) as r:
-        ok = r.status == 200
+    try:
+        with urllib.request.urlopen(req, timeout=8) as r:
+            ok = r.status == 200
+    except Exception as e:
+        _LAST_ERR["put"] = type(e).__name__ + ": " + str(e)[:200]
+        raise
     if ok:
         with _HUB_LOCK:
             if isinstance(_HUB_CACHE["data"], dict):
@@ -981,6 +988,11 @@ class H(BaseHTTPRequestHandler):
         p = urlsplit(self.path).path
         if p == "/healthz":
             self.send_json({"ok": True, "version": VERSION})
+            return
+        if p == "/api/diag":
+            self.send_json({"hub": bool(HUB), "hub_len": len(HUB), "key_len": len(HUB_KEY),
+                            "access": bool(ACCESS_KEY), "put_err": _LAST_ERR["put"],
+                            "slots": sorted(_MEM.keys())})
             return
         if not self._key_ok():
             self.send_html(KEY_PAGE, 401)
