@@ -14,7 +14,7 @@ from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urldefrag, urljoin, urlsplit
 
-VERSION = "2.2"
+VERSION = "3.0"
 
 DEVICES = [
     ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "كمبيوتر"),
@@ -45,7 +45,7 @@ RISKY_PATHS = ("/login", "/signin", "/signup", "/register", "/logout", "/signout
                "/unsubscribe", "/wp-admin", "/wp-login")
 
 
-def hget(opener, url, ua=None, timeout=None):
+def hget(opener, url, ua=None, timeout=None, rec=None):
     headers = {
         "User-Agent": ua or random.choice(DEVICES)[0],
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
@@ -58,6 +58,8 @@ def hget(opener, url, ua=None, timeout=None):
     t0 = time.perf_counter()
     try:
         with opener.open(req, timeout=timeout or REQ_TIMEOUT) as r:
+            if rec is not None:
+                rec["ttfb"] = (time.perf_counter() - t0) * 1000.0
             data = r.read()
             if (r.headers.get("Content-Encoding") or "").lower() == "gzip":
                 try:
@@ -212,6 +214,7 @@ class Stats(object):
         self.heaviest = {"url": "", "bytes": 0, "ms": 0.0}
         self.slowest_asset = {"url": "", "bytes": 0, "ms": 0.0}
         self.devices = Counter()
+        self.ttfb = []
 
     def add(self, url, status, ms, size, err, is_page=False):
         with self.lock:
@@ -272,6 +275,15 @@ class Run(object):
         self.targets = [t for t in (opts.get("targets") or []) if t]
         self.assets_filter = set(opts.get("assets") or [])
         self.do_clicks = bool(opts.get("clicks", True))
+        self.ramp = "ramp" if str(opts.get("ramp") or "") == "ramp" else "steady"
+        try:
+            self.thr_p95 = int(opts.get("thr_p95") or 0)
+        except Exception:
+            self.thr_p95 = 0
+        try:
+            self.thr_err = float(opts.get("thr_err") or 0)
+        except Exception:
+            self.thr_err = 0.0
 
     def device(self):
         if self.mix_devices:
@@ -308,7 +320,11 @@ class Run(object):
                 if self.stop_evt.is_set():
                     break
                 t_start = time.perf_counter()
-                status, ms, size, ctype, body, err = hget(opener, url, ua)
+                _rc = {}
+                status, ms, size, ctype, body, err = hget(opener, url, ua, rec=_rc)
+                if _rc.get("ttfb"):
+                    with st.lock:
+                        st.ttfb.append(_rc["ttfb"])
                 self.throttle(size)
                 st.add(url, status, ms, size, err, is_page=True)
                 seen.add(url)
@@ -393,6 +409,20 @@ class Run(object):
                     self.stats.add(u, s2, m2, z2, e2)
 
     # ---------- التشغيل ----------
+    def arrivals(self):
+        """مواعيد دخول الزوار: ثابت (متساوي) أو تدريجي (المعدل بيزيد لآخر الاختبار)."""
+        n = max(1, self.visitors)
+        d = float(self.duration)
+        if self.ramp != "ramp" or n < 3:
+            return [d * i / n for i in range(n)]
+        w = [3.0 - 2.8 * (i / float(n - 1)) for i in range(n)]
+        tot = sum(w)
+        out, acc = [], 0.0
+        for x in w:
+            out.append(d * acc / tot)
+            acc += x
+        return out
+
     def go(self):
         def sampler():
             while not self.fin_evt.is_set():
@@ -400,12 +430,15 @@ class Run(object):
                     self.stats.active_samples.append(self.stats.visitors_active)
                 time.sleep(1.0)
         threading.Thread(target=sampler, daemon=True).start()
-        interval = self.duration / float(self.visitors)
+        sched = self.arrivals()
         t0 = time.time()
         for i in range(self.visitors):
             if self.stop_evt.is_set():
                 break
-            if i > 0 and (time.time() - t0) > self.duration:
+            wait = t0 + sched[i] - time.time()
+            if wait > 0:
+                time.sleep(min(wait, 5.0))
+            if i > 0 and (time.time() - t0) > self.duration + 2:
                 self.stop_reason = self.stop_reason or "خلصت المدة قبل ما كل الزوار يدخلوا"
                 break
             self.sem.acquire()
@@ -419,7 +452,6 @@ class Run(object):
                 self.stop_reason = "الموقع بيرفض الطلبات كتير - وقفنا تلقائي"
                 self.stop_evt.set()
                 break
-            time.sleep(interval)
         for t in list(self.threads):
             t.join(timeout=120)
         self.finished = time.time()
@@ -444,6 +476,8 @@ class Run(object):
                "slowest_ms": s["slowest_ms"], "avg_ms": s["avg_ms"], "p95": s["p95"],
                "rps": s["rps"], "elapsed": s["elapsed"], "trigger": s["trigger"],
                "state": s["state"], "score": s["score"], "full_avg_ms": s["full_avg_ms"],
+               "ttfb_avg": s.get("ttfb_avg", 0), "err_pct": s.get("err_pct", 0),
+               "passed": (s.get("thresholds") or {}).get("passed"), "ramp": s.get("ramp", "steady"),
                "snap": s}
         h = load_json(HIST, [])
         if not isinstance(h, list):
@@ -471,6 +505,9 @@ class Run(object):
         full = sorted(st.page_full.items(), key=lambda kv: -kv[1])
         full_vals = [v for _, v in st.page_full.items()]
         full_avg = round(sum(full_vals) / float(len(full_vals)), 1) if full_vals else 0.0
+        tt = sorted(st.ttfb)
+        ttfb_avg = round(sum(tt) / float(len(tt)), 1) if tt else 0.0
+        ttfb_p95 = round(tt[min(len(tt) - 1, int(round(0.95 * (len(tt) - 1))))], 1) if tt else 0.0
         out = {
             "id": self.id, "state": self.state, "url": self.url,
             "visitors": self.visitors, "duration": self.duration, "concurrency": self.concurrency,
@@ -497,22 +534,48 @@ class Run(object):
             "slowest_asset": st.slowest_asset,
             "devices": dict(st.devices),
             "opts": {"mix_devices": self.mix_devices, "kbps": self.kbps,
-                     "clicks": self.do_clicks, "targets": len(self.targets)},
+                     "clicks": self.do_clicks, "targets": len(self.targets), "ramp": self.ramp},
+            "ttfb_avg": ttfb_avg, "ttfb_p95": ttfb_p95, "ramp": self.ramp,
+            "peak_rps": max(st.per_sec.values()) if st.per_sec else 0,
         }
+        out["err_pct"] = round(100.0 * out["errors"] / float(max(1, out["requests"])), 2)
+        checks = []
+        if self.thr_p95 > 0:
+            checks.append({"name": "أبطأ ٥٪ من الطلبات", "limit": self.thr_p95, "actual": out["p95"],
+                           "ok": out["p95"] <= self.thr_p95})
+        if self.thr_err > 0:
+            checks.append({"name": "نسبة الأخطاء", "limit": self.thr_err, "actual": out["err_pct"],
+                           "ok": out["err_pct"] <= self.thr_err})
+        out["thresholds"] = {"p95": self.thr_p95, "err": self.thr_err, "checks": checks,
+                             "passed": (all(c["ok"] for c in checks) if checks else None)}
         out["score"] = score_of(out)
+        out["score_parts"] = score_breakdown(out)
         return out
 
 
-def score_of(s):
-    """درجة من ١٠٠: أخطاء + سرعة الرد + أبطأ ٥٪ + زمن التحميل الكامل."""
-    pts = 100.0
+def score_breakdown(s):
+    """منين جت الدرجة: كل خصم وسببه، على أساس سرعة التحميل الحقيقية."""
     req = max(1, s.get("requests") or 1)
     err_rate = (s.get("errors") or 0) / float(req)
-    pts -= min(45.0, err_rate * 180.0)
-    pts -= min(20.0, max(0.0, ((s.get("avg_ms") or 0) - 300.0) / 45.0))
-    pts -= min(15.0, max(0.0, ((s.get("p95") or 0) - 900.0) / 120.0))
-    pts -= min(20.0, max(0.0, ((s.get("full_avg_ms") or 0) - 1500.0) / 250.0))
-    return max(0, int(round(pts)))
+    ttfb = s.get("ttfb_avg") or 0.0
+    avg = s.get("avg_ms") or 0.0
+    p95 = s.get("p95") or 0.0
+    full = s.get("full_avg_ms") or 0.0
+    d_err = min(40.0, err_rate * 160.0)
+    d_ttfb = min(20.0, max(0.0, (ttfb - 200.0) / 25.0)) if ttfb else 0.0
+    d_avg = min(10.0, max(0.0, (avg - 400.0) / 80.0))
+    d_p95 = min(12.0, max(0.0, (p95 - 800.0) / 120.0))
+    d_full = min(25.0, max(0.0, (full - 1500.0) / 200.0))
+    return [{"name": "أخطاء", "penalty": round(d_err, 1)},
+            {"name": "أول بايت (TTFB)", "penalty": round(d_ttfb, 1)},
+            {"name": "متوسط الرد", "penalty": round(d_avg, 1)},
+            {"name": "أبطأ ٥٪", "penalty": round(d_p95, 1)},
+            {"name": "التحميل الكامل", "penalty": round(d_full, 1)}]
+
+
+def score_of(s):
+    """درجة من ١٠٠: TTFB + متوسط الرد + أبطأ ٥٪ + التحميل الكامل + الأخطاء."""
+    return max(0, int(round(100.0 - sum(p["penalty"] for p in score_breakdown(s)))))
 
 
 def scan_site(url, max_pages=6):
@@ -902,7 +965,9 @@ def sched_loop():
                             start_run({"url": cfg.get("url"), "visitors": want,
                                        "duration": remaining, "concurrency": cfg.get("concurrency"),
                                        "trigger": "plan", "kbps": cfg.get("kbps"),
-                                       "mix_devices": cfg.get("mix_devices", True), "clicks": cfg.get("clicks", True)})
+                                       "mix_devices": cfg.get("mix_devices", True), "clicks": cfg.get("clicks", True),
+                                       "ramp": cfg.get("ramp") or "steady", "thr_p95": cfg.get("thr_p95") or 0,
+                                       "thr_err": cfg.get("thr_err") or 0})
                             cfg["plan_last"] = key
                             cfg["last_run"] = int(now)
                             save_json(SCHED, cfg)
@@ -966,7 +1031,8 @@ def start_run(cfg):
             return {"error": msg}
     opts = {"mix_devices": cfg.get("mix_devices", True), "kbps": cfg.get("kbps") or 0,
             "clicks": cfg.get("clicks", True), "targets": cfg.get("targets") or [],
-            "assets": cfg.get("assets") or []}
+            "assets": cfg.get("assets") or [], "ramp": cfg.get("ramp") or "steady",
+            "thr_p95": cfg.get("thr_p95") or 0, "thr_err": cfg.get("thr_err") or 0}
     r = Run(url, cfg.get("visitors") or 100, cfg.get("duration") or 60, cfg.get("concurrency") or 0,
             trigger=cfg.get("trigger") or "manual", opts=opts)
     RUNS[r.id] = r
@@ -1036,6 +1102,7 @@ def pdf_report(s, prev=None):
         ("متوسط الرد", ms(s.get("avg_ms", 0))),
         ("أبطأ رد", ms(s.get("slowest_ms", 0))),
         ("٩٥٪ من الردود", ms(s.get("p95", 0))),
+        ("أول بايت (TTFB)", ms(s.get("ttfb_avg", 0))),
         ("زمن التحميل الكامل (متوسط)", ms(s.get("full_avg_ms", 0))),
         ("طلبات في الثانية", str(s.get("rps", 0))),
         ("حجم التحميل", "%.1f م.ب" % ((s.get("bytes") or 0) / 1048576.0)),
@@ -1047,6 +1114,11 @@ def pdf_report(s, prev=None):
         c.setFont(font, 12)
         c.drawString(40, y, str(v))
         y -= 22
+    _th = s.get("thresholds") or {}
+    if _th.get("checks"):
+        c.setFont(font, 11)
+        c.drawRightString(W - 40, y, ar("عدّى العتبة" if _th.get("passed") else "فشل العتبة"))
+        y -= 16
     y -= 8
     c.setFont(font, 13)
     c.drawRightString(W - 40, y, ar("أبطأ ٥ صفحات"))
@@ -1195,6 +1267,15 @@ a.lnk{color:#FFFFFF;font-size:13px;margin-inline-end:12px;text-decoration:underl
       <div><label>الزوار</label><input id="visitors" type="number" value="100" min="1"></div>
       <div><label>المدة (ثانية)</label><input id="duration" type="number" value="60" min="5"></div>
     </div>
+    <label>دخول الزوار</label>
+    <select id="ramp">
+      <option value="steady">ثابت — نفس المعدل من أول الاختبار لآخره</option>
+      <option value="ramp">تدريجي — يبدأ هادي ويزيد لآخر الاختبار</option>
+    </select>
+    <div class="row">
+      <div><label>عتبة أبطأ ٥٪ (م.ث) — ٠ = مقفولة</label><input id="thr_p95" type="number" value="0" min="0"></div>
+      <div><label>عتبة الأخطاء (%) — ٠ = مقفولة</label><input id="thr_err" type="number" value="0" min="0" step="0.5"></div>
+    </div>
     <label class="chk"><input type="checkbox" id="mix" checked> أجهزة مختلفة (موبايل/كمبيوتر/تابلت)</label>
     <label class="chk"><input type="checkbox" id="clicks" checked> الزائر يضغط لينكات وأزرار (بدون أي إجراء بيغيّر حاجة)</label>
     <label class="chk"><input type="checkbox" id="slow3g"> محاكاة شبكة ضعيفة (3G)</label>
@@ -1220,7 +1301,10 @@ a.lnk{color:#FFFFFF;font-size:13px;margin-inline-end:12px;text-decoration:underl
       <div class="stat"><span>أبطأ رد</span><b id="s_slow">—</b></div>
       <div class="stat"><span>٩٥٪ من الردود</span><b id="s_p95">—</b></div>
       <div class="stat"><span>التحميل الكامل</span><b id="s_full">—</b></div>
+      <div class="stat"><span>أول بايت (TTFB)</span><b id="s_ttfb">—</b></div>
+      <div class="stat"><span>أعلى معدل/ث</span><b id="s_peak">0</b></div>
     </div>
+    <div id="verdict"></div>
     <div class="chart" id="chart"></div>
     <div id="compare"></div>
     <div id="done" class="hide" style="margin-top:10px">
@@ -1264,6 +1348,14 @@ a.lnk{color:#FFFFFF;font-size:13px;margin-inline-end:12px;text-decoration:underl
     <div id="hcmp" style="margin-top:10px"></div>
     <div style="margin-top:10px"><a class="lnk" href="/api/history.csv">تصدير CSV</a></div>
   </div>
+  <div class="card"><h2>الدرجة عبر الزمن</h2><div class="chart" id="schart"></div><div class="muted" id="scinfo"></div></div>
+  <div class="card">
+    <h2>قارن تشغيلين</h2>
+    <div class="row"><div><label>التشغيل الأول</label><select id="ca"></select></div>
+    <div><label>التشغيل التاني</label><select id="cb"></select></div></div>
+    <button class="go" id="cmpgo">قارن</button>
+    <div id="cmpout"></div>
+  </div>
   <div class="card"><div id="hist"></div></div>
 </section>
 
@@ -1300,7 +1392,8 @@ document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
 });
 function body(){
   return {url:$('#url').value.trim(),visitors:+$('#visitors').value||100,duration:+$('#duration').value||60,
-    concurrency:0,mix_devices:$('#mix').checked,clicks:$('#clicks').checked,kbps:$('#slow3g').checked?400:0};
+    concurrency:0,mix_devices:$('#mix').checked,clicks:$('#clicks').checked,kbps:$('#slow3g').checked?400:0,
+    ramp:$('#ramp').value,thr_p95:+$('#thr_p95').value||0,thr_err:+$('#thr_err').value||0};
 }
 async function start(cfg){
   $('#warn').textContent='';
@@ -1337,6 +1430,22 @@ function paint(s){
   $('#s_rps').textContent=s.rps||0;$('#s_avg').textContent=ms(s.avg_ms);
   $('#s_slow').textContent=ms(s.slowest_ms);$('#s_p95').textContent=ms(s.p95);
   $('#s_full').textContent=ms(s.full_avg_ms);
+  $('#s_ttfb').textContent=ms(s.ttfb_avg);
+  $('#s_peak').textContent=s.peak_rps||0;
+  const th=s.thresholds||{};
+  const cval=c=>c.name.indexOf('أخطاء')>=0?(c.actual+'%'):ms(c.actual);
+  const clim=c=>c.name.indexOf('أخطاء')>=0?(c.limit+'%'):ms(c.limit);
+  let vh='';
+  if(th.checks&&th.checks.length){
+    vh='<div style="margin-top:10px"><span class="pill'+(th.passed?'':' bad')+'">'+(th.passed?'عدّى العتبة':'فشل العتبة')+'</span>';
+    vh+='<div class="muted" style="margin-top:6px">'+th.checks.map(c=>c.name+': '+cval(c)+' (الحد '+clim(c)+')').join(' • ')+'</div></div>';
+  }
+  const sp2=(s.score_parts||[]);
+  const parts=sp2.filter(p=>p.penalty>0);
+  if(s.state!=='running'&&sp2.length){
+    vh+='<div class="muted" style="margin-top:8px">الدرجة من ١٠٠'+(parts.length?' ناقص '+parts.map(p=>p.name+' −'+p.penalty).join('، '):' — مفيش خصم')+'</div>';
+  }
+  $('#verdict').innerHTML=vh;
   $('#lsub').textContent=(s.elapsed||0)+' ث • أقصى زوار في نفس اللحظة '+fmt(s.visitors_peak)+(s.stop_reason?(' • '+s.stop_reason):'');
   const mx=Math.max.apply(null,(s.series||[1]).concat([1]));
   $('#chart').innerHTML=(s.series||[]).map(v=>'<div style="height:'+Math.max(1,Math.round(58*v/mx))+'px"></div>').join('');
@@ -1411,7 +1520,52 @@ async function loadHist(){
     const s=c.pct>0?'أبطأ':'أسرع';
     $('#hcmp').innerHTML='<div class="pill'+(c.pct>0?' bad':'')+'">'+s+' بنسبة '+Math.abs(c.pct)+'% ('+(c.delta_ms>0?'+':'')+c.delta_ms+' م.ث) عن اللي قبله</div>';
   }else $('#hcmp').innerHTML='';
+  const sc=(j.items||[]).slice(-20);
+  $('#schart').innerHTML=sc.map(r=>{
+    const v=Math.max(0,Math.min(100,r.score||0));
+    const col=v>=80?'#FFFFFF':(v>=60?'#A8A29B':'#D8382A');
+    return '<div title="'+v+'" style="height:'+Math.max(2,Math.round(58*v/100))+'px;background:'+col+'"></div>';
+  }).join('');
+  $('#scinfo').textContent=sc.length?('آخر '+sc.length+' اختبار • أقصى درجة '+Math.max.apply(null,sc.map(r=>r.score||0))+' • أقل درجة '+Math.min.apply(null,sc.map(r=>r.score||0))):'لسه مفيش نتايج';
+  const opts=(j.items||[]).slice().reverse().map(r=>{
+    const d=new Date((r.ts||0)*1000).toLocaleString('ar-EG',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+    const u=(r.url||'').replace('https://','').replace('http://','');
+    return '<option value="'+r.id+'">'+d+' • درجة '+(r.score===null||r.score===undefined?'—':r.score)+' • '+u.slice(0,26)+'</option>';
+  }).join('');
+  $('#ca').innerHTML=opts;$('#cb').innerHTML=opts;
+  if((j.items||[]).length>1){$('#ca').selectedIndex=1;$('#cb').selectedIndex=0;}
 }
+window.cmpRun=async()=>{
+  const j=await api('/api/history');
+  const all=j.items||[];
+  const A=all.find(r=>r.id===$('#ca').value), B=all.find(r=>r.id===$('#cb').value);
+  if(!A||!B){$('#cmpout').innerHTML='<div class="err">اختار تشغيلين</div>';return;}
+  const sa=A.snap||A, sb=B.snap||B;
+  const plain=['الدرجة','طلبات/ث','نسبة الأخطاء'];
+  const rows=[['الدرجة',sa.score,sb.score,1],['أول بايت',sa.ttfb_avg,sb.ttfb_avg,0],
+              ['متوسط الرد',sa.avg_ms,sb.avg_ms,0],['أبطأ ٥٪',sa.p95,sb.p95,0],
+              ['التحميل الكامل',sa.full_avg_ms,sb.full_avg_ms,0],
+              ['نسبة الأخطاء',sa.err_pct,sb.err_pct,0],['طلبات/ث',sa.rps,sb.rps,1]];
+  const fmtv=(n,v)=>n==='نسبة الأخطاء'?(Number(v||0).toFixed(1)+'%'):(plain.indexOf(n)>=0?String(v||0):ms(v));
+  let h='<div class="tbl"><table><tr><th>البند</th><th>الأول</th><th>التاني</th><th>الفرق</th></tr>';
+  rows.forEach(r=>{
+    const n=r[0],a=Number(r[1]||0),b=Number(r[2]||0),hb=r[3],d=b-a;
+    const good=hb?d>0:d<0;
+    const col=Math.abs(d)<0.01?'#A8A29B':(good?'#FFFFFF':'#D8382A');
+    const dv=plain.indexOf(n)>=0?Number(d).toFixed(1):String(Math.round(d));
+    h+='<tr><td>'+n+'</td><td>'+fmtv(n,a)+'</td><td>'+fmtv(n,b)+'</td><td style="color:'+col+'">'+(Math.abs(d)<0.01?'—':((d>0?'+':'')+dv))+'</td></tr>';
+  });
+  h+='</table></div>';
+  const chart=[['أول بايت',sa.ttfb_avg,sb.ttfb_avg],['متوسط الرد',sa.avg_ms,sb.avg_ms],['أبطأ ٥٪',sa.p95,sb.p95],['التحميل الكامل',sa.full_avg_ms,sb.full_avg_ms]];
+  h+='<div style="margin-top:12px">'+chart.map(c=>{
+    const mx=Math.max(1,Number(c[1])||0,Number(c[2])||0);
+    return '<div style="margin-top:8px"><div class="muted">'+c[0]+'</div>'+
+      '<div style="height:9px;background:#A8A29B;border-radius:5px;width:'+Math.max(2,Math.round(100*(Number(c[1])||0)/mx))+'%;margin-top:4px"></div>'+
+      '<div style="height:9px;background:#FFFFFF;border-radius:5px;width:'+Math.max(2,Math.round(100*(Number(c[2])||0)/mx))+'%;margin-top:3px"></div></div>';
+  }).join('')+'<div class="muted" style="margin-top:6px">الرمادي = الأول • الأبيض = التاني</div></div>';
+  $('#cmpout').innerHTML=h;
+};
+$('#cmpgo').onclick=cmpRun;
 const DAYS=['الأحد','الاتنين','الثلاثاء','الأربعاء','الخميس','الجمعة','السبت'];
 function wkGrid(list){
   let h='';
@@ -1500,6 +1654,17 @@ def render_report(s, prev=None):
     if prev:
         d = (s.get("avg_ms") or 0) - (prev.get("avg_ms") or 0)
         cmp_html = '<div class="card">مقارنة باللي قبله: <b>%s%s م.ث</b> في متوسط الرد.</div>' % ("+" if d >= 0 else "", round(d, 1))
+    _th = s.get("thresholds") or {}
+    vcard = ""
+    if _th.get("checks"):
+        _items = []
+        for _c in _th["checks"]:
+            _err = "أخطاء" in _c["name"]
+            _a = (str(_c["actual"]) + "%") if _err else ms(_c["actual"])
+            _l = (str(_c["limit"]) + "%") if _err else ms(_c["limit"])
+            _items.append("<div>%s: %s (الحد %s)</div>" % (esc(_c["name"]), _a, _l))
+        vcard = '<div class="card"><h2>%s</h2>%s</div>' % (
+            "عدّى العتبة" if _th.get("passed") else "فشل العتبة", "".join(_items))
     return """<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>تقرير Aura Zahma</title>
 <style>%s</style><div class="wrap">
@@ -1514,8 +1679,10 @@ def render_report(s, prev=None):
 <div class="stat"><span>أبطأ رد</span><b>%s</b></div>
 <div class="stat"><span>٩٥٪ من الردود</span><b>%s</b></div>
 <div class="stat"><span>التحميل الكامل</span><b>%s</b></div>
+<div class="stat"><span>أول بايت (TTFB)</span><b>%s</b></div>
 <div class="stat"><span>حجم التحميل</span><b>%.1f م.ب</b></div>
 </div></div>
+%s
 %s
 <div class="card"><h2>أبطأ ٥ صفحات</h2><div class="tbl"><table>%s</table></div></div>
 <div class="card"><h2>أثقل ملف</h2>%s</div>
@@ -1524,7 +1691,8 @@ def render_report(s, prev=None):
 </div></html>""" % (REPORT_CSS, esc(s.get("url", "")), score, verdict,
                    fmt(s.get("visitors_done", 0)), fmt(s.get("requests", 0)), fmt(s.get("errors", 0)),
                    ms(s.get("avg_ms")), ms(s.get("slowest_ms")), ms(s.get("p95")), ms(s.get("full_avg_ms")),
-                   (s.get("bytes") or 0) / 1048576.0, cmp_html, rows_pages, heavy, errs, s.get("id"))
+                   ms(s.get("ttfb_avg")),
+                   (s.get("bytes") or 0) / 1048576.0, cmp_html, vcard, rows_pages, heavy, errs, s.get("id"))
 
 
 KEY_PAGE = """<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
@@ -1708,7 +1876,8 @@ class H(BaseHTTPRequestHandler):
             if not isinstance(cur, dict):
                 cur = dict(SCHED_DEFAULT)
             for k in ("enabled", "days", "time", "url", "visitors", "duration", "concurrency",
-                      "tz_offset_min", "plan_enabled", "plan", "weekly", "kbps", "mix_devices", "clicks"):
+                      "tz_offset_min", "plan_enabled", "plan", "weekly", "kbps", "mix_devices", "clicks",
+                      "ramp", "thr_p95", "thr_err"):
                 if k in cfg:
                     cur[k] = cfg[k]
             if cfg.get("weekly"):
