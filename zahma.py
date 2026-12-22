@@ -1213,7 +1213,7 @@ SEC_ERR_SIGS = [
     (re.compile(rb"at System\.|Microsoft \.NET"), "أثر أخطاء .NET"),
     (re.compile(rb"<b>Notice</b>:|<b>Warning</b>:"), "تحذيرات ظاهرة في الصفحة"),
 ]
-SEC_W = {"header": 5.0, "cookie": 6.0, "path": 25.0, "pathsoft": 2.0, "http": 15.0,
+SEC_W = {"header": 5.0, "cookie": 6.0, "path": 25.0, "pathsoft": 6.0, "http": 15.0,
          "hsts": 8.0, "tls": 10.0, "cert": 15.0, "certexp": 6.0, "info": 4.0}
 SEC_HEADERS = [
     ("csp", "content-security-policy", "CSP (سياسة المحتوى)",
@@ -1379,14 +1379,24 @@ def security_scan(url):
                 add("header:hsts-weak", "warn", "HSTS مدة قصيرة",
                     "max-age الحالي %s ثانية، وأقل من ٦ شهور مش كفاية." % age,
                     "زوّد max-age لـ31536000 (سنة) وضيف includeSubDomains.", ref)
-        elif hid == "xfo" and val.strip().upper() not in ("DENY", "SAMEORIGIN"):
-            add("header:xfo-weak", "warn", "X-Frame-Options بقيمة غريبة",
-                "القيمة الحالية %s مش من القيم الموصى بها." % val[:40],
-                "خليها SAMEORIGIN أو DENY.", ref)
-        elif hid == "referrer" and "unsafe-url" in val.lower():
-            add("header:referrer-weak", "warn", "Referrer-Policy مكشوفة",
-                "unsafe-url بتبعت اللينك الكامل لمواقع تانية.",
-                "خليها strict-origin-when-cross-origin.", ref)
+            else:
+                add("header:hsts:ok", "ok", "تمام: " + label, "", "")
+        elif hid == "xfo":
+            if val.strip().upper() not in ("DENY", "SAMEORIGIN"):
+                add("header:xfo-weak", "warn", "X-Frame-Options بقيمة غريبة",
+                    "القيمة الحالية %s مش من القيم الموصى بها." % val[:40],
+                    "خليها SAMEORIGIN أو DENY.", ref)
+            else:
+                add("header:xfo:ok", "ok", "تمام: " + label, "", "")
+        elif hid == "referrer":
+            if "unsafe-url" in val.lower():
+                add("header:referrer-weak", "warn", "Referrer-Policy مكشوفة",
+                    "unsafe-url بتبعت اللينك الكامل لمواقع تانية.",
+                    "خليها strict-origin-when-cross-origin.", ref)
+            else:
+                add("header:referrer:ok", "ok", "تمام: " + label, "", "")
+        else:
+            add("header:%s:ok" % hid, "ok", "تمام: " + label, "", "")
 
     # HTTPS
     tls = _sec_tls(host)
@@ -1442,6 +1452,7 @@ def security_scan(url):
                 "https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie")
 
     # المسارات المكشوفة (٧ طلبات بالكتير، فاصل ٠.٧ ثانية)
+    soft = []
     t_scan = time.time()
     for p, label in SEC_PATHS:
         if nreq["n"] >= 12 or (time.time() - t_scan) > 18:
@@ -1459,15 +1470,19 @@ def security_scan(url):
                     "اقفل المسار ده على مستوى السيرفر (403 أو احذفه)، ولو فيه مفاتيح ظهرت غيّرها فورًا.",
                     "https://owasp.org/www-project-top-ten/")
             else:
-                add("pathsoft:%s" % p, "warn", "مسار بيرد 200: %s" % p,
-                    "الموقع بيرجّع صفحة على %s بس مش واضح إنها ملف حقيقي — ممكن تكون صفحة الموقع العامة لكل المسارات." % p,
-                    "افتح %s%s بنفسك واتأكد؛ لو ملف حقيقي اقفله." % (base, p),
-                    "")
+                soft.append(p)
         elif st3 >= 500:
             add("path500:%s" % p, "warn", "خطأ سيرفر على مسار غير موجود: %s" % p,
                 "رد بـ%s على مسار مش موجود — ده بيقول للمهاجم إن فيه حاجة هناك." % st3,
                 "خلي أي مسار مش موجود يرد 404 ثابت من غير تفاصيل.",
                 "https://owasp.org/www-project-top-ten/")
+
+    if soft:
+        add("pathsoft", "warn", "مسارات بترد 200 من غير محتوى معروف",
+            "المسارات دي بترجع صفحة عادية: %s — غالبًا الموقع بيرد على أي مسار بصفحته العامة، مش ملفات حقيقية."
+            % "، ".join(soft[:5]),
+            "افتح المسارات دي بنفسك واتأكد؛ لو أي واحد منهم ملف حقيقي اقفله على مستوى السيرفر.",
+            "https://owasp.org/www-project-top-ten/")
 
     # تسريب معلومات
     srv = hd.get("server", "")
