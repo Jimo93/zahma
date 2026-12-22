@@ -1165,6 +1165,16 @@ th{font-size:11.5px;color:#A8A29B}
 .el .u{color:#A8A29B;font-size:11.5px;word-break:break-all;direction:ltr;text-align:left}
 .hide{display:none}
 a.lnk{color:#FFFFFF;font-size:13px;margin-inline-end:12px;text-decoration:underline;font-weight:600}
+.tbl{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%}
+.tbl table{min-width:100%}
+.tbl td,.tbl th{white-space:nowrap}
+.tbl td.u{white-space:normal;overflow-wrap:anywhere;direction:ltr;text-align:left}
+.hrow{display:flex;align-items:center;gap:8px;padding:10px 0;border-bottom:1px solid #2E2925;font-size:12.5px;flex-wrap:wrap}
+.hrow .d{flex:1 1 110px;min-width:0;overflow-wrap:anywhere}
+.hrow .n{color:#A8A29B;white-space:nowrap}
+.badge{min-width:34px;text-align:center;border:1px solid #FFFFFF;border-radius:9px;padding:2px 7px;font-weight:700;font-size:12px}
+.badge.bad{border-color:#D8382A;color:#D8382A}
+@media(max-width:520px){.stats{grid-template-columns:1fr 1fr}.hrow{font-size:12px}}
 </style></head><body>
 <header><span style="width:26px;height:26px;border-radius:7px;background:#1E1B18;border:1px solid #3A342E;display:inline-grid;place-items:center"><span style="width:7px;height:7px;border-radius:50%;background:#D8382A;display:block"></span></span><b>Aura Zahma</b><span class="sub" id="hdr">اختبار تحمّل + قياس</span></header>
 <nav>
@@ -1331,11 +1341,11 @@ function paint(s){
   const mx=Math.max.apply(null,(s.series||[1]).concat([1]));
   $('#chart').innerHTML=(s.series||[]).map(v=>'<div style="height:'+Math.max(1,Math.round(58*v/mx))+'px"></div>').join('');
   const sp=(s.slowest_pages||[]);
-  $('#slowpages').innerHTML=sp.length?('<h2 style="margin-top:14px">أبطأ ٥ صفحات</h2><table>'+sp.map(r=>'<tr><td dir="ltr" style="text-align:left">'+r.url+'</td><td>'+ms(r.ms)+'</td></tr>').join('')+'</table>'):'';
+  $('#slowpages').innerHTML=sp.length?('<h2 style="margin-top:14px">أبطأ ٥ صفحات</h2><div class="tbl"><table>'+sp.map(r=>'<tr><td class="u">'+r.url+'</td><td>'+ms(r.ms)+'</td></tr>').join('')+'</table></div>'):'';
   const hv=s.heaviest||{};
   $('#heavy').innerHTML=hv.url?('<h2 style="margin-top:14px">أثقل ملف</h2><div class="muted" dir="ltr" style="text-align:left">'+hv.url+'</div><div>'+((hv.bytes||0)/1048576).toFixed(2)+' م.ب • '+ms(hv.ms)+'</div>'):'';
   const tp=(s.top_pages||[]);
-  $('#top').innerHTML=tp.length?('<h2 style="margin-top:14px">أكتر الصفحات</h2><table>'+tp.map(r=>'<tr><td dir="ltr" style="text-align:left">'+r[0]+'</td><td>'+fmt(r[1])+'</td></tr>').join('')+'</table>'):'';
+  $('#top').innerHTML=tp.length?('<h2 style="margin-top:14px">أكتر الصفحات</h2><div class="tbl"><table>'+tp.map(r=>'<tr><td class="u">'+r[0]+'</td><td>'+fmt(r[1])+'</td></tr>').join('')+'</table></div>'):'';
   $('#errs').innerHTML=(s.err_samples||[]).length?('<h2 style="margin-top:14px">أخطاء</h2>'+s.err_samples.slice(0,5).map(e=>'<div class="err">'+e.error+' — <span dir="ltr">'+e.url+'</span></div>').join('')):'';
 }
 $('#mgo').onclick=async()=>{
@@ -1377,15 +1387,22 @@ $('#sgo').onclick=async()=>{
 async function loadHist(){
   const j=await api('/api/history');
   const rows=(j.items||[]).slice().reverse();
-  let h='<tr><th>التاريخ</th><th>الدرجة</th><th>الزوار</th><th>الطلبات</th><th>متوسط</th><th>أبطأ</th><th>أخطاء</th><th></th></tr>';
+  let h='';
   rows.slice(0,20).forEach(r=>{
-    h+='<tr><td>'+new Date((r.ts||0)*1000).toLocaleString('ar-EG',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})+'</td>'+
-       '<td>'+((r.score===undefined)?'—':r.score)+'</td><td>'+fmt(r.visitors_done)+'</td><td>'+fmt(r.requests)+'</td>'+
-       '<td>'+ms(r.avg_ms)+'</td><td>'+ms(r.slowest_ms)+'</td><td>'+fmt(r.errors)+'</td>'+
-       '<td><a class="lnk" href="/report/'+r.id+'">تقرير</a><a class="lnk" href="/report/'+r.id+'.pdf">PDF</a></td></tr>';
+    const d=new Date((r.ts||0)*1000).toLocaleString('ar-EG',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+    const sc=(r.score===undefined||r.score===null)?'—':r.score;
+    const bad=(r.score!==undefined&&r.score<70)?' bad':'';
+    h+='<div class="hrow">'+
+       '<span class="badge'+bad+'">'+sc+'</span>'+
+       '<span class="d">'+d+'</span>'+
+       '<span class="n">متوسط '+ms(r.avg_ms)+'</span>'+
+       '<span class="n">أخطاء '+fmt(r.errors)+'</span>'+
+       '<a class="lnk" href="/report/'+r.id+'">تقرير</a>'+
+       '<a class="lnk" href="/report/'+r.id+'.pdf">PDF</a>'+
+       '</div>';
   });
-  if(!rows.length)h+='<tr><td colspan="8">لسه مفيش نتايج</td></tr>';
-  $('#hist').innerHTML='<table>'+h+'</table>';
+  if(!rows.length)h='<div class="muted">لسه مفيش نتايج</div>';
+  $('#hist').innerHTML=h;
   const l7=(j.items||[]).slice(-7);
   const mx=Math.max.apply(null,l7.map(r=>r.avg_ms||1).concat([1]));
   $('#hchart').innerHTML=l7.map(r=>'<div style="height:'+Math.max(2,Math.round(58*(r.avg_ms||0)/mx))+'px"></div>').join('');
@@ -1462,6 +1479,8 @@ th{font-size:12px;color:#5b7078}
 h2{font-size:16px;margin:18px 0 8px}
 .err{color:#b91c1c;font-size:13px;word-break:break-all}
 .big{font-size:44px;font-weight:800}
+.tbl{overflow-x:auto;max-width:100%}
+.tbl td{white-space:nowrap}.tbl td.u{white-space:normal;overflow-wrap:anywhere;direction:ltr;text-align:left}
 """
 
 
@@ -1470,7 +1489,7 @@ def render_report(s, prev=None):
     score = s.get("score", 0)
     verdict = ("الموقع استحمل: %s زائر دخلوا و%s طلب." % (fmt(s.get("visitors_done", 0)), fmt(s.get("requests", 0)))) \
         if not bad else ("فيه %s خطأ من %s طلب." % (fmt(s.get("errors", 0)), fmt(s.get("requests", 0))))
-    rows_pages = "".join('<tr><td dir="ltr" style="text-align:left">%s</td><td>%s</td></tr>' % (esc(p.get("url")), ms(p.get("ms")))
+    rows_pages = "".join('<tr><td class="u">%s</td><td>%s</td></tr>' % (esc(p.get("url")), ms(p.get("ms")))
                          for p in (s.get("slowest_pages") or [])) or '<tr><td colspan="2">—</td></tr>'
     hv = s.get("heaviest") or {}
     heavy = ('<div class="muted" dir="ltr" style="text-align:left">%s</div><div>%.2f م.ب في %s</div>' %
@@ -1498,7 +1517,7 @@ def render_report(s, prev=None):
 <div class="stat"><span>حجم التحميل</span><b>%.1f م.ب</b></div>
 </div></div>
 %s
-<div class="card"><h2>أبطأ ٥ صفحات</h2><table>%s</table></div>
+<div class="card"><h2>أبطأ ٥ صفحات</h2><div class="tbl"><table>%s</table></div></div>
 <div class="card"><h2>أثقل ملف</h2>%s</div>
 <div class="card"><h2>أخطاء</h2>%s</div>
 <div class="card"><a href="/report/%s.pdf">تقرير PDF</a> • <a href="/api/history.csv">تصدير CSV</a> • <a href="/">رجوع</a></div>
