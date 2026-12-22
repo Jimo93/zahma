@@ -1368,10 +1368,19 @@ def security_scan(url):
         val = hd.get(hname, "")
         if not val:
             add("header:" + hid, "warn", "ناقص: " + label, meaning, fix, ref)
-        elif hid == "csp" and "unsafe-inline" in val.lower():
-            add("header:csp-weak", "warn", "CSP موجودة بس ضعيفة",
-                "فيها unsafe-inline، يعني السكربتات المكتوبة جوه الصفحة مسموحة، وده بيلغي أغلب الحماية.",
-                "شيل 'unsafe-inline' من CSP واستخدم nonce أو hash للسكربتات اللي محتاجها.", ref)
+        elif hid == "csp":
+            _dirs = {}
+            for _part in val.split(";"):
+                _bits = _part.strip().split()
+                if _bits:
+                    _dirs[_bits[0].lower()] = " ".join(_bits[1:]).lower()
+            _scripts = _dirs.get("script-src", _dirs.get("default-src", ""))
+            if "unsafe-inline" in _scripts:
+                add("header:csp-weak", "warn", "CSP موجودة بس ضعيفة",
+                    "سكربتات الصفحة نفسها مسموحة (unsafe-inline في script-src)، وده بيلغي أغلب الحماية من XSS.",
+                    "شيل 'unsafe-inline' من script-src واستخدم nonce أو hash للسكربتات اللي محتاجها.", ref)
+            else:
+                add("header:csp:ok", "ok", "تمام: " + label, "", "")
         elif hid == "hsts":
             m = re.search(r"max-age\s*=\s*(\d+)", val)
             age = int(m.group(1)) if m else 0
@@ -2210,8 +2219,9 @@ async function loadSched(){
   $('#cinfo').textContent=s.next_run?('المرة الجاية: '+new Date(s.next_run*1000).toLocaleString('ar-EG')):'مفيش جدول شغال';
   const sites=await api('/api/sites');
   const names=Object.keys(sites||{});
-  $('#sites').innerHTML=names.length?names.map(n=>'<div class="el"><div><b>'+n+'</b><div class="u">'+sites[n].url+'</div></div><button class="alt" style="width:auto;padding:6px 10px" onclick="useSite(\\''+n+'\\')">استخدم</button></div>').join(''):'<div class="muted">لسه مفيش مواقع محفوظة</div>';
+  $('#sites').innerHTML=names.length?names.map(n=>'<div class="el"><div><b>'+n+'</b><div class="u">'+sites[n].url+'</div></div><button class="alt" style="width:auto;padding:6px 10px" data-site="'+n+'">استخدم</button></div>').join(''):'<div class="muted">لسه مفيش مواقع محفوظة</div>';
 }
+document.addEventListener('click',e=>{const b=e.target.closest('[data-site]');if(b)useSite(b.dataset.site);});
 window.useSite=async n=>{
   const sites=await api('/api/sites');
   const s=sites[n];if(!s)return;
@@ -2336,6 +2346,8 @@ button{width:100%;padding:12px;border:0;border-radius:12px;background:#2C99D6;co
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    server_version = "AuraZahma"
+    sys_version = ""
 
     def log_message(self, *a):
         pass
@@ -2354,9 +2366,23 @@ class H(BaseHTTPRequestHandler):
             return True
         return ("zk=" + ACCESS_KEY) in (self.headers.get("Cookie") or "")
 
+    def _sec_headers(self):
+        n = getattr(self, "_nonce", "")
+        csp = ("default-src 'self'; script-src 'self'" + (" 'nonce-%s'" % n if n else "") +
+               "; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; "
+               "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        return {"Content-Security-Policy": csp,
+                "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+                "X-Frame-Options": "DENY",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "strict-origin-when-cross-origin",
+                "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()"}
+
     def send_bytes(self, b, ctype, code=200, extra=None):
         self.send_response(code)
         self._cookie()
+        for _k, _v in self._sec_headers().items():
+            self.send_header(_k, _v)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(b)))
         for k, v in (extra or {}).items():
@@ -2385,7 +2411,8 @@ class H(BaseHTTPRequestHandler):
             self.send_html(KEY_PAGE, 401)
             return
         if p in ("/", "/index.html"):
-            self.send_html(INDEX)
+            self._nonce = uuid.uuid4().hex
+            self.send_html(INDEX.replace("<script>", '<script nonce="%s">' % self._nonce, 1))
         elif p.startswith("/report/"):
             rid = p.split("/")[-1]
             is_pdf = rid.endswith(".pdf")
