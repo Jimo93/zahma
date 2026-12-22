@@ -6,7 +6,7 @@
 تشغيل محلي: python3 zahma.py --port 8080
 """
 
-import argparse, csv, gzip, http.cookiejar, io, json, os, random, re, sys, threading, time, uuid
+import argparse, calendar, csv, gzip, http.cookiejar, io, json, os, random, re, socket, ssl, sys, threading, time, uuid
 import urllib.error, urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -706,7 +706,8 @@ HUB_KEY = (os.environ.get("ZAHMA_HUB_KEY") or "").strip()
 ACCESS_KEY = (os.environ.get("ZAHMA_ACCESS_KEY") or "").strip()
 TG_TOKEN = (os.environ.get("ZAHMA_TG_TOKEN") or "").strip()
 TG_CHAT = (os.environ.get("ZAHMA_TG_CHAT") or "").strip()
-SLOTS = {"history.json": "hist", "schedule.json": "sched", "sites.json": "sites"}
+SLOTS = {"history.json": "hist", "schedule.json": "sched", "sites.json": "sites",
+         "security.json": "seclist"}
 _MEM = {}
 _MEM_LOCK = threading.Lock()
 _LAST_ERR = {"put": "", "get": ""}
@@ -751,6 +752,7 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 HIST = os.path.join(BASE, "history.json")
 SCHED = os.path.join(BASE, "schedule.json")
 SITES = os.path.join(BASE, "sites.json")
+SECF = os.path.join(BASE, "security.json")
 SCHED_DEFAULT = {"enabled": False, "days": 1, "time": "21:00", "url": "",
                  "visitors": 100, "duration": 60, "concurrency": 100,
                  "tz_offset_min": 120, "next_run": 0, "last_run": 0,
@@ -1192,6 +1194,543 @@ def last7(url=""):
     return rows[-7:]
 
 
+# ---------- فحص الأمان (سلبي: قراءة فقط، مفيش حقن ولا تخمين) ----------
+SEC_UA = "AuraZahma-Security/3.1 (+https://zahma.onrender.com)"
+SEC_PATHS = [("/.env", "ملف متغيرات البيئة"), ("/.git/config", "إعدادات جت"),
+             ("/backup", "نسخة احتياطية"), ("/admin", "لوحة إدارة"),
+             ("/wp-admin", "لوحة ووردبريس"), ("/package.json", "ملف حزم المشروع"),
+             ("/server-status", "صفحة حالة السيرفر")]
+SEC_SIGS = [
+    (re.compile(rb"DB_PASSWORD|APP_KEY|SECRET_KEY|DATABASE_URL|AWS_SECRET|API_KEY"), "متغيرات بيئة أو مفاتيح"),
+    (re.compile(rb"\[core\]|\[remote "), "ملف إعدادات جت"),
+    (re.compile(rb"Index of /|Directory listing for"), "سرد مجلدات"),
+    (re.compile(rb'"dependencies"\s*:'), "ملف حزم مشروع"),
+    (re.compile(rb"Apache Server Status|Server Status"), "صفحة حالة السيرفر"),
+]
+SEC_ERR_SIGS = [
+    (re.compile(rb"Traceback \(most recent call last\)"), "أثر أخطاء بايثون"),
+    (re.compile(rb"Fatal error:|Warning: mysqli|SQLSTATE"), "أخطاء قاعدة بيانات"),
+    (re.compile(rb"at System\.|Microsoft \.NET"), "أثر أخطاء .NET"),
+    (re.compile(rb"<b>Notice</b>:|<b>Warning</b>:"), "تحذيرات ظاهرة في الصفحة"),
+]
+SEC_W = {"header": 5.0, "cookie": 6.0, "path": 25.0, "pathsoft": 2.0, "http": 15.0,
+         "hsts": 8.0, "tls": 10.0, "cert": 15.0, "certexp": 6.0, "info": 4.0}
+SEC_HEADERS = [
+    ("csp", "content-security-policy", "CSP (سياسة المحتوى)",
+     "بتمنع أي سكربت غريب إنه يتشغّل جوه صفحتك، وهي أقوى حماية من ثغرات XSS.",
+     "ضيف هيدر Content-Security-Policy بالقيمة: default-src 'self'; object-src 'none'; frame-ancestors 'none' — وبعدها ظبّطها على اللي موقعك محتاجه.",
+     "https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy"),
+    ("hsts", "strict-transport-security", "HSTS (إجبار HTTPS)",
+     "بتقول للمتصفح: متكلمنيش غير على HTTPS لمدة معينة، فمفيش حد يقدر ينزّل اتصالك لـhttp.",
+     "ضيف Strict-Transport-Security: max-age=31536000; includeSubDomains — بس بعد ما تتأكد إن HTTPS شغال على كل الصفحات.",
+     "https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Strict-Transport-Security"),
+    ("xfo", "x-frame-options", "X-Frame-Options",
+     "بتمنع حد إنه يحط موقعك جوه إطار في موقعه ويخدع زوارك (clickjacking).",
+     "ضيف X-Frame-Options: SAMEORIGIN (أو DENY لو مش بتستخدم إطارات).",
+     "https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/X-Frame-Options"),
+    ("xcto", "x-content-type-options", "X-Content-Type-Options",
+     "بتمنع المتصفح إنه يخمّن نوع الملف، وهي مدخل شائع لتنفيذ سكربت من ملف مرفوع.",
+     "ضيف X-Content-Type-Options: nosniff.",
+     "https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/X-Content-Type-Options"),
+    ("referrer", "referrer-policy", "Referrer-Policy",
+     "بتحدد إيه اللي بيتسرّب من لينك صفحتك للمواقع التانية اللي بتفتحها.",
+     "ضيف Referrer-Policy: strict-origin-when-cross-origin.",
+     "https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Referrer-Policy"),
+    ("perm", "permissions-policy", "Permissions-Policy",
+     "بتقفل صلاحيات المتصفح الحساسة (كاميرا، ميكروفون، موقع) على صفحتك.",
+     "ضيف Permissions-Policy: camera=(), microphone=(), geolocation=().",
+     "https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Permissions-Policy"),
+]
+
+
+class _NoRedir(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _sec_get(url, timeout=8, follow=True, limit=8192):
+    """طلب قراءة واحد بس، بيرجّع (status, headers, body, err, ms)."""
+    handlers = [urllib.request.HTTPSHandler()]
+    if not follow:
+        handlers.append(_NoRedir())
+    opener = urllib.request.build_opener(*handlers)
+    req = urllib.request.Request(url, method="GET", headers={
+        "User-Agent": SEC_UA, "Accept": "*/*", "Accept-Encoding": "identity"})
+    t0 = time.perf_counter()
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            data = r.read(limit)
+            return r.status, list(r.headers.items()), data, None, (time.perf_counter() - t0) * 1000.0
+    except urllib.error.HTTPError as e:
+        try:
+            data = e.read(limit)
+        except Exception:
+            data = b""
+        return e.code, (list(e.headers.items()) if e.headers else []), data, None, (time.perf_counter() - t0) * 1000.0
+    except Exception as e:
+        return 0, [], b"", type(e).__name__ + ": " + str(e)[:120], (time.perf_counter() - t0) * 1000.0
+
+
+def _sec_tls(host, port=443):
+    """إصدار TLS والشهادة. المصافحة بس، مفيش أي بيانات بتتبعت."""
+    T = 5
+    out = {"version": "", "days_left": None, "valid": True, "legacy": False, "err": ""}
+    ctx = ssl.create_default_context()
+    try:
+        with socket.create_connection((host, port), timeout=T) as raw:
+            with ctx.wrap_socket(raw, server_hostname=host) as ss:
+                out["version"] = ss.version() or ""
+                cert = ss.getpeercert() or {}
+                na = cert.get("notAfter")
+                if na:
+                    try:
+                        tm = time.strptime(na, "%b %d %H:%M:%S %Y %Z")
+                        out["days_left"] = int((calendar.timegm(tm) - time.time()) / 86400.0)
+                    except Exception:
+                        pass
+    except ssl.SSLCertVerificationError as e:
+        out["valid"] = False
+        out["err"] = str(e)[:160]
+        try:
+            c2 = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            c2.check_hostname = False
+            c2.verify_mode = ssl.CERT_NONE
+            with socket.create_connection((host, port), timeout=T) as raw:
+                with c2.wrap_socket(raw, server_hostname=host) as ss:
+                    out["version"] = ss.version() or ""
+        except Exception:
+            pass
+    except Exception as e:
+        out["err"] = type(e).__name__ + ": " + str(e)[:120]
+    for ver in (ssl.TLSVersion.TLSv1, ssl.TLSVersion.TLSv1_1):
+        try:
+            c3 = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            c3.check_hostname = False
+            c3.verify_mode = ssl.CERT_NONE
+            c3.minimum_version = ver
+            c3.maximum_version = ver
+            try:
+                c3.set_ciphers("DEFAULT:@SECLEVEL=0")
+            except Exception:
+                pass
+            with socket.create_connection((host, port), timeout=T) as raw:
+                with c3.wrap_socket(raw, server_hostname=host):
+                    out["legacy"] = True
+                    break
+        except Exception:
+            continue
+    return out
+
+
+def _sec_cookies(headers):
+    out = []
+    for k, v in headers:
+        if k.lower() != "set-cookie":
+            continue
+        parts = [p.strip() for p in v.split(";") if p.strip()]
+        if not parts or "=" not in parts[0]:
+            continue
+        name = parts[0].split("=", 1)[0].strip()
+        flags = [p.lower() for p in parts[1:]]
+        out.append({"name": name,
+                    "secure": any(f == "secure" for f in flags),
+                    "httponly": any(f == "httponly" for f in flags),
+                    "samesite": next((p.split("=", 1)[1] for p in flags if p.startswith("samesite=")), "")})
+    return out
+
+
+def security_scan(url):
+    """فحص إعدادات أمان: هيدرز، HTTPS، TLS، شهادة، كوكيز، مسارات مكشوفة، تسريب معلومات."""
+    u = (url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        u = "https://" + u.lstrip("/")
+    sp = urlsplit(u)
+    host = sp.hostname or ""
+    if not host or "." not in host:
+        return {"error": "اللينك مش صحيح - لازم يبقى زي https://example.com"}
+    base = sp.scheme + "://" + sp.netloc
+    findings = []
+    nreq = {"n": 0}
+
+    def add(fid, sev, title, meaning, fix, ref=""):
+        findings.append({"id": fid, "sev": sev, "title": title, "meaning": meaning, "fix": fix, "ref": ref})
+
+    status, headers, body, err, ms = _sec_get(base + "/")
+    nreq["n"] += 1
+    if err or not status:
+        return {"error": "مش قادر أوصل للموقع: " + (err or "مفيش رد")}
+    hd = {}
+    for k, v in headers:
+        kl = k.lower()
+        hd[kl] = (hd.get(kl, "") + (", " if kl in hd else "") + v)
+
+    for hid, hname, label, meaning, fix, ref in SEC_HEADERS:
+        val = hd.get(hname, "")
+        if not val:
+            add("header:" + hid, "warn", "ناقص: " + label, meaning, fix, ref)
+        elif hid == "csp" and "unsafe-inline" in val.lower():
+            add("header:csp-weak", "warn", "CSP موجودة بس ضعيفة",
+                "فيها unsafe-inline، يعني السكربتات المكتوبة جوه الصفحة مسموحة، وده بيلغي أغلب الحماية.",
+                "شيل 'unsafe-inline' من CSP واستخدم nonce أو hash للسكربتات اللي محتاجها.", ref)
+        elif hid == "hsts":
+            m = re.search(r"max-age\s*=\s*(\d+)", val)
+            age = int(m.group(1)) if m else 0
+            if age < 15552000:
+                add("header:hsts-weak", "warn", "HSTS مدة قصيرة",
+                    "max-age الحالي %s ثانية، وأقل من ٦ شهور مش كفاية." % age,
+                    "زوّد max-age لـ31536000 (سنة) وضيف includeSubDomains.", ref)
+        elif hid == "xfo" and val.strip().upper() not in ("DENY", "SAMEORIGIN"):
+            add("header:xfo-weak", "warn", "X-Frame-Options بقيمة غريبة",
+                "القيمة الحالية %s مش من القيم الموصى بها." % val[:40],
+                "خليها SAMEORIGIN أو DENY.", ref)
+        elif hid == "referrer" and "unsafe-url" in val.lower():
+            add("header:referrer-weak", "warn", "Referrer-Policy مكشوفة",
+                "unsafe-url بتبعت اللينك الكامل لمواقع تانية.",
+                "خليها strict-origin-when-cross-origin.", ref)
+
+    # HTTPS
+    tls = _sec_tls(host)
+    if sp.scheme == "http":
+        st2, h2, b2, e2, _ = _sec_get("http://" + sp.netloc + "/", follow=False, timeout=8)
+        nreq["n"] += 1
+        loc = ""
+        for k, v in h2:
+            if k.lower() == "location":
+                loc = v
+        if 300 <= st2 < 400 and loc.lower().startswith("https://"):
+            add("http:redirect", "ok", "الموقع بيحوّل لـHTTPS", "", "")
+        elif st2:
+            add("http:open", "warn", "الموقع بيرد على http من غير تحويل",
+                "يعني المحتوى بيتبعت مشفّر وشغال على http، وأي حد على نفس الشبكة يقدر يشوفه أو يعدّله.",
+                "خلي السيرفر يحوّل أي طلب http لـhttps برد 301، وشغّل HSTS بعدها.",
+                "https://developer.mozilla.org/en-US/docs/Web/HTTP/Redirections")
+    if not tls["valid"]:
+        add("cert:invalid", "risk", "شهادة HTTPS فيها مشكلة",
+            "المتصفح مش قادر يتحقق من الشهادة: " + (tls["err"] or "غير معروفة"),
+            "جدّد الشهادة من مزوّد الاستضافة أو Let's Encrypt، وتأكد إن اسم الدومين مطابق.",
+            "https://letsencrypt.org/docs/")
+    elif tls["days_left"] is not None and tls["days_left"] < 15:
+        add("cert:expiring", "warn", "الشهادة قربت تخلص",
+            "باقي لها %s يوم بس." % tls["days_left"],
+            "جدّد الشهادة قبل ما تخلص، وأفضل تشغّل تجديد تلقائي.",
+            "https://letsencrypt.org/docs/")
+    if tls["legacy"]:
+        add("tls:legacy", "warn", "لسه بيقبل TLS قديم (1.0/1.1)",
+            "البروتوكولات القديمة فيها ثغرات معروفة ومفروض تتقفل.",
+            "اقفل TLS 1.0 و1.1 من إعدادات السيرفر، وخلي 1.2 و1.3 بس.",
+            "https://developer.mozilla.org/en-US/docs/Web/Security/Transport_Layer_Security")
+    if tls["version"]:
+        add("tls:version", "ok", "إصدار TLS: " + tls["version"], "", "")
+
+    # الكوكيز
+    for c in _sec_cookies(headers):
+        nm = c["name"]
+        if not c["secure"]:
+            add("cookie:%s:secure" % nm, "warn", "كوكي «%s» من غير Secure" % nm,
+                "الكوكي بيتبعت على http كمان، فأي حد على الشبكة يقدر ياخده.",
+                "ضيف Secure لكوكي %s." % nm,
+                "https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie")
+        if not c["httponly"]:
+            add("cookie:%s:httponly" % nm, "warn", "كوكي «%s» من غير HttpOnly" % nm,
+                "أي سكربت في الصفحة يقدر يقرا الكوكي، وده اللي بيسرّب الجلسات في ثغرات XSS.",
+                "ضيف HttpOnly لكوكي %s." % nm,
+                "https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie")
+        if not c["samesite"]:
+            add("cookie:%s:samesite" % nm, "warn", "كوكي «%s» من غير SameSite" % nm,
+                "من غير SameSite، مواقع تانية تقدر تبعته مع طلباتها (CSRF).",
+                "ضيف SameSite=Lax (أو Strict) لكوكي %s." % nm,
+                "https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie")
+
+    # المسارات المكشوفة (٧ طلبات بالكتير، فاصل ٠.٧ ثانية)
+    t_scan = time.time()
+    for p, label in SEC_PATHS:
+        if nreq["n"] >= 12 or (time.time() - t_scan) > 18:
+            break
+        time.sleep(0.7)
+        st3, h3, b3, e3, _ = _sec_get(base + p, timeout=6, follow=False, limit=2048)
+        nreq["n"] += 1
+        if not st3 or st3 in (401, 403, 404, 410) or 300 <= st3 < 400:
+            continue
+        if st3 == 200:
+            hit = next((nm for rx, nm in SEC_SIGS if rx.search(b3 or b"")), "")
+            if hit:
+                add("path:%s" % p, "risk", "مسار مكشوف: %s" % p,
+                    "الموقع بيرجّع %s (%s) وفيه %s — ده مش المفروض يبقى متاح للعامة." % (p, label, hit),
+                    "اقفل المسار ده على مستوى السيرفر (403 أو احذفه)، ولو فيه مفاتيح ظهرت غيّرها فورًا.",
+                    "https://owasp.org/www-project-top-ten/")
+            else:
+                add("pathsoft:%s" % p, "warn", "مسار بيرد 200: %s" % p,
+                    "الموقع بيرجّع صفحة على %s بس مش واضح إنها ملف حقيقي — ممكن تكون صفحة الموقع العامة لكل المسارات." % p,
+                    "افتح %s%s بنفسك واتأكد؛ لو ملف حقيقي اقفله." % (base, p),
+                    "")
+        elif st3 >= 500:
+            add("path500:%s" % p, "warn", "خطأ سيرفر على مسار غير موجود: %s" % p,
+                "رد بـ%s على مسار مش موجود — ده بيقول للمهاجم إن فيه حاجة هناك." % st3,
+                "خلي أي مسار مش موجود يرد 404 ثابت من غير تفاصيل.",
+                "https://owasp.org/www-project-top-ten/")
+
+    # تسريب معلومات
+    srv = hd.get("server", "")
+    if re.search(r"\d", srv):
+        add("info:server", "warn", "إصدار السيرفر ظاهر",
+            "الهيدر Server بيقول «%s» — النسخة دي بتساعد اللي بيدوّر على ثغرة معروفة." % srv[:60],
+            "خلي السيرفر يبعت اسم عام من غير رقم إصدار، أو شيل الهيدر.",
+            "https://owasp.org/www-project-top-ten/")
+    if hd.get("x-powered-by"):
+        add("info:powered", "warn", "X-Powered-By ظاهر",
+            "بيقول «%s» — بيكشف التقنية والإصدار." % hd["x-powered-by"][:60],
+            "شيل هيدر X-Powered-By من إعدادات السيرفر أو التطبيق.", "")
+    if nreq["n"] < 12:
+        time.sleep(0.7)
+        st4, h4, b4, e4, _ = _sec_get(base + "/zahma-check-" + uuid.uuid4().hex[:8], follow=False, timeout=6)
+        nreq["n"] += 1
+        for rx, nm in SEC_ERR_SIGS:
+            if rx.search(b4 or b""):
+                add("info:error", "warn", "صفحة الخطأ بتكشف تفاصيل",
+                    "صفحة 404 فيها %s، وده بيدّي المهاجم خريطة للموقع." % nm,
+                    "خلي صفحات الأخطاء رسالة عامة، وسجّل التفاصيل في اللوج بس.",
+                    "https://owasp.org/www-project-top-ten/")
+                break
+        for cm in re.findall(rb"<!--(.{0,400}?)-->", (body or b""), re.S)[:12]:
+            low = cm.lower()
+            if b"/" in cm and any(w in low for w in (b"admin", b"backup", b"api", b"key", b"password", b"todo")):
+                add("info:comment", "warn", "تعليق في الصفحة بيكشف مسار",
+                    "في تعليق HTML فيه مسار أو كلمة حساسة، وأي حد بيفتح «مصدر الصفحة» بيشوفه.",
+                    "امسح التعليقات القديمة من صفحات الإنتاج.",
+                    "")
+                break
+
+    pts = 100.0
+    for f in findings:
+        if f["sev"] == "ok":
+            continue
+        key = f["id"].split(":")[0]
+        if f["id"].startswith("header:csp-weak") or f["id"].startswith("header:hsts-weak"):
+            key = "header"
+        if f["id"].startswith("cookie:"):
+            key = "cookie"
+        if f["id"].startswith("path:"):
+            key = "path"
+        if f["id"].startswith("pathsoft:"):
+            key = "pathsoft"
+        if f["id"].startswith("path500:"):
+            key = "pathsoft"
+        if f["id"].startswith("http:"):
+            key = "http"
+        if f["id"].startswith("cert:invalid"):
+            key = "cert"
+        if f["id"].startswith("cert:expiring"):
+            key = "certexp"
+        if f["id"].startswith("tls:legacy"):
+            key = "tls"
+        if f["id"].startswith("info:"):
+            key = "info"
+        pts -= SEC_W.get(key, 4.0)
+    pts = max(0, int(round(pts)))
+    risks = [f for f in findings if f["sev"] == "risk"]
+    warns = [f for f in findings if f["sev"] == "warn"]
+    if risks:
+        verdict = "فيه خطر"
+    elif warns or pts < 85:
+        verdict = "فيه ملاحظات"
+    else:
+        verdict = "آمن"
+    steps = []
+    for f in risks + warns:
+        if len(steps) >= 8:
+            break
+        steps.append({"title": f["title"], "fix": f["fix"], "sev": f["sev"]})
+    return {"ok": True, "id": uuid.uuid4().hex[:8], "ts": int(time.time()), "url": base, "host": host,
+            "score": pts, "verdict": verdict, "findings": findings, "steps": steps,
+            "requests": nreq["n"], "ms": round(ms, 1), "tls": tls,
+            "counts": {"risk": len(risks), "warn": len(warns),
+                       "ok": len([f for f in findings if f["sev"] == "ok"])},
+            "note": "فحص إعدادات أمان (قراءة فقط) — مش اختبار اختراق: مفيش فحص XSS ولا SQLi ولا تجريب كلمات سر."}
+
+
+SEC_NAMES = {"risk": "خطر", "warn": "ملاحظة", "ok": "تمام"}
+
+
+def security_csv():
+    lst = load_json(SECF, [])
+    if not isinstance(lst, list):
+        lst = []
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["time", "url", "score", "verdict", "risk", "warn", "requests",
+                "tls", "cert_days_left", "findings", "steps"])
+    for r in lst:
+        c = r.get("counts") or {}
+        t = r.get("tls") or {}
+        w.writerow([time.strftime("%Y-%m-%d %H:%M", time.localtime(r.get("ts") or 0)), r.get("url", ""),
+                    r.get("score", ""), r.get("verdict", ""), c.get("risk", 0), c.get("warn", 0),
+                    r.get("requests", 0), t.get("version", ""),
+                    "" if t.get("days_left") is None else t.get("days_left"),
+                    " | ".join((f.get("title") or "") for f in (r.get("findings") or []) if f.get("sev") != "ok"),
+                    " | ".join((s.get("fix") or "") for s in (r.get("steps") or []))])
+    return "\ufeff" + out.getvalue()
+
+
+def _pdf_font():
+    try:
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.ttfonts import TTFont
+    except Exception:
+        return None, "Helvetica", None
+    font_path = os.path.join(BASE, "font.ttf")
+    if not os.path.exists(font_path):
+        font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    try:
+        pdfmetrics.registerFont(TTFont("ZahmaFont", font_path))
+        return font_path, "ZahmaFont", True
+    except Exception:
+        return None, "Helvetica", False
+
+
+def _ar_func():
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+
+        def ar(t):
+            return get_display(arabic_reshaper.reshape(str(t)))
+        return ar
+    except Exception:
+        def ar(t):
+            return str(t)
+        return ar
+
+
+def sec_pdf(r):
+    """تقرير أمان PDF."""
+    try:
+        from reportlab.pdfgen import canvas
+        from reportlab.lib.pagesizes import A4
+    except Exception:
+        return None
+    _fp, font, _ok = _pdf_font()
+    ar = _ar_func()
+    buf = io.BytesIO()
+    W, H = A4
+    c = canvas.Canvas(buf, pagesize=A4)
+    y = H - 60
+    c.setFont(font, 20)
+    c.drawRightString(W - 40, y, ar("Aura Zahma - تقرير أمان"))
+    y -= 24
+    c.setFont(font, 10)
+    c.drawRightString(W - 40, y, ar(str(r.get("url", ""))[:80]))
+    y -= 14
+    c.drawRightString(W - 40, y, ar(time.strftime("%Y-%m-%d %H:%M", time.localtime(r.get("ts") or time.time()))))
+    y -= 26
+    cnt = r.get("counts") or {}
+    c.setFont(font, 26)
+    c.drawRightString(W - 40, y, ar("%s / 100" % r.get("score", 0)))
+    y -= 22
+    c.setFont(font, 14)
+    c.drawRightString(W - 40, y, ar(str(r.get("verdict", ""))))
+    y -= 18
+    c.setFont(font, 10)
+    xx = W - 40
+    for _lb, _vl in (("خطر", cnt.get("risk", 0)), ("ملاحظات", cnt.get("warn", 0)), ("تمام", cnt.get("ok", 0))):
+        _t = ar(_lb)
+        c.drawRightString(xx, y, _t)
+        xx -= c.stringWidth(_t, font, 10) + 6
+        c.drawRightString(xx, y, str(_vl))
+        xx -= c.stringWidth(str(_vl), font, 10) + 20
+    y -= 26
+
+    def block(title, lines, size=10, lead=15):
+        nonlocal y
+        if y < 90:
+            c.showPage()
+            y = H - 60
+        c.setFont(font, 13)
+        c.drawRightString(W - 40, y, ar(title))
+        y -= 18
+        c.setFont(font, size)
+        for ln in lines:
+            if y < 70:
+                c.showPage()
+                y = H - 60
+                c.setFont(font, size)
+            c.drawRightString(W - 40, y, ar(ln[:110]))
+            y -= lead
+        y -= 8
+
+    steps = r.get("steps") or []
+    if steps:
+        _ard = str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")
+        block("خطوات النهاردة - بالترتيب",
+              [str(i + 1).translate(_ard) + ". " + s.get("fix", "")[:100] for i, s in enumerate(steps)])
+    for sev, label in (("risk", "خطر"), ("warn", "ملاحظات")):
+        items = [f for f in (r.get("findings") or []) if f.get("sev") == sev]
+        if not items:
+            continue
+        lines = []
+        for f in items[:14]:
+            lines.append("• " + str(f.get("title", "")))
+            if f.get("meaning"):
+                lines.append("   " + str(f.get("meaning"))[:100])
+        block(label, lines)
+    block("حدود الفحص", [str(r.get("note", ""))[:110],
+                        "الطلبات اللي اتبعتت: %s" % r.get("requests", 0),
+                        "إصدار TLS: %s" % ((r.get("tls") or {}).get("version") or "غير معروف")])
+    c.setFont(font, 9)
+    c.drawRightString(W - 40, 40, ar("اتعمل بـ Aura Zahma"))
+    c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
+def render_security(r):
+    cnt = r.get("counts") or {}
+    tls = r.get("tls") or {}
+    sev_color = {"risk": "#b91c1c", "warn": "#92400e", "ok": "#0f766e"}
+    steps = "".join('<div style="display:flex;gap:10px;padding:9px 0;border-bottom:1px solid #eef3f5">'
+                    '<b style="color:#b91c1c;min-width:18px">%d</b><div>%s</div></div>'
+                    % (i + 1, esc(s.get("fix", ""))) for i, s in enumerate(r.get("steps") or [])) or \
+        '<div style="color:#0f766e">مفيش حاجة مستعجلة — كل الفحوصات عدّت.</div>'
+    def cards(sev):
+        out = []
+        for f in (r.get("findings") or []):
+            if f.get("sev") != sev:
+                continue
+            ref = (' <a href="%s" target="_blank" rel="noopener">المرجع</a>' % esc(f["ref"])) if f.get("ref") else ""
+            out.append('<div style="padding:10px 0;border-bottom:1px solid #eef3f5">'
+                       '<b style="color:%s">%s</b>'
+                       '<div style="color:#334155;margin-top:3px">%s</div>'
+                       '<div style="margin-top:4px"><b>الإصلاح:</b> %s%s</div></div>'
+                       % (sev_color.get(sev, "#334155"), esc(f.get("title", "")),
+                          esc(f.get("meaning", "")), esc(f.get("fix", "")), ref))
+        return "".join(out)
+    body = ""
+    if (cnt.get("risk") or 0) > 0:
+        body += '<div class="card"><h2 style="color:#b91c1c">خطر (%s)</h2>%s</div>' % (cnt.get("risk"), cards("risk"))
+    if (cnt.get("warn") or 0) > 0:
+        body += '<div class="card"><h2>ملاحظات (%s)</h2>%s</div>' % (cnt.get("warn"), cards("warn"))
+    if (cnt.get("ok") or 0) > 0:
+        body += '<div class="card"><h2>تمام (%s)</h2>%s</div>' % (cnt.get("ok"), cards("ok"))
+    return """<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>تقرير أمان - Aura Zahma</title>
+<style>%s</style><div class="wrap">
+<h1>تقرير أمان</h1><div class="sub" dir="ltr" style="text-align:right">%s</div>
+<div class="card"><div class="big">%s<span style="font-size:16px;color:#5b7078"> / ١٠٠</span></div>
+<div><b>%s</b> • خطر %s • ملاحظات %s • تمام %s</div>
+<div style="color:#5b7078;font-size:13px;margin-top:6px">%s</div></div>
+<div class="card"><h2>خطوات النهاردة — بالترتيب</h2>%s</div>
+%s
+<div class="card"><h2>تفاصيل الفحص</h2>
+<div>إصدار TLS: %s</div>
+<div>الشهادة: %s</div>
+<div>عدد الطلبات: %s</div></div>
+<div class="card"><a href="/security/%s.pdf">تقرير PDF</a> • <a href="/api/security.csv">تصدير CSV</a> • <a href="/">رجوع</a></div>
+</div></html>""" % (REPORT_CSS, esc(r.get("url", "")), r.get("score", 0), esc(r.get("verdict", "")),
+                   cnt.get("risk", 0), cnt.get("warn", 0), cnt.get("ok", 0), esc(r.get("note", "")),
+                   steps, body, esc(tls.get("version") or "غير معروف"),
+                   ("باقي لها %s يوم" % tls.get("days_left")) if tls.get("days_left") is not None else "—",
+                   r.get("requests", 0), r.get("id", ""))
+
+
 INDEX = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Aura Zahma</title>
 <style>
@@ -1256,6 +1795,7 @@ table.cmp td,table.cmp th{white-space:normal;overflow-wrap:anywhere;padding:7px 
 <button data-t="measure">قياس لينك</button>
 <button data-t="scan">العناصر</button>
 <button data-t="hist">السجل</button>
+<button data-t="sec">الأمان</button>
 <button data-t="sched">الجدول</button>
 </nav>
 <div class="wrap">
@@ -1361,6 +1901,20 @@ table.cmp td,table.cmp th{white-space:normal;overflow-wrap:anywhere;padding:7px 
   <div class="card"><div id="hist"></div></div>
 </section>
 
+<section id="tab-sec" class="hide">
+  <div class="card">
+    <h2>فحص الأمان</h2>
+    <label>لينك الموقع</label>
+    <input id="xurl" placeholder="https://example.com" dir="ltr">
+    <div class="muted" style="margin-top:8px">فحص إعدادات: هيدرز الأمان، HTTPS، شهادة، كوكيز، مسارات مكشوفة، وتسريب معلومات. مفيش حقن ولا تجريب كلمات سر — ١٢ طلب بالكتير بفاصل بينهم.</div>
+    <label class="chk"><input type="checkbox" id="xagree"> أؤكد إن ده موقعي أو موقع مسموح لي بفحصه</label>
+    <button class="go" id="xgo">افحص</button>
+    <div class="muted" id="xwarn" style="margin-top:8px"></div>
+  </div>
+  <div class="card hide" id="xout"></div>
+  <div class="card"><h2>آخر الفحوصات</h2><div id="xhist"></div></div>
+</section>
+
 <section id="tab-sched" class="hide">
   <div class="card">
     <h2>الجدول الأسبوعي</h2>
@@ -1388,8 +1942,9 @@ let runId=null,timer=null;
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('nav button').forEach(x=>x.classList.remove('on'));
   b.classList.add('on');
-  ['test','measure','scan','hist','sched'].forEach(t=>$('#tab-'+t).classList.toggle('hide',t!==b.dataset.t));
+  ['test','measure','scan','hist','sec','sched'].forEach(t=>$('#tab-'+t).classList.toggle('hide',t!==b.dataset.t));
   if(b.dataset.t==='hist')loadHist();
+  if(b.dataset.t==='sec')loadSecHist();
   if(b.dataset.t==='sched')loadSched();
 });
 function body(){
@@ -1574,6 +2129,54 @@ window.cmpRun=async()=>{
   $('#cmpout').innerHTML=h;
 };
 $('#cmpgo').onclick=cmpRun;
+$('#xgo').onclick=async()=>{
+  const u=$('#xurl').value.trim();
+  if(!u){$('#xwarn').textContent='اكتب لينك الموقع';$('#xwarn').className='err';return;}
+  if(!$('#xagree').checked){$('#xwarn').textContent='لازم تأكد إن ده موقعك أو موقع مسموح لك بفحصه';$('#xwarn').className='err';return;}
+  $('#xwarn').textContent='';$('#xout').classList.remove('hide');
+  $('#xout').innerHTML='<div class="muted">بيفحص… ممكن ياخد لحد ٢٠ ثانية</div>';
+  $('#xgo').disabled=true;
+  const r=await api('/api/security',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:u,agree:true})});
+  $('#xgo').disabled=false;
+  if(r.error){$('#xout').innerHTML='<div class="err">'+r.error+'</div>';return;}
+  paintSec(r);loadSecHist();
+};
+function sevLabel(s){return s==='risk'?'خطر':(s==='warn'?'ملاحظة':'تمام');}
+function secCard(f,sev){
+  const t='<b'+(sev==='risk'?' class="err"':'')+'>'+f.title+'</b>';
+  const m='<div class="muted" style="margin-top:3px">'+f.meaning+'</div>';
+  const x=f.fix?('<div style="margin-top:3px;font-size:12.5px">الإصلاح: '+f.fix+'</div>'):'';
+  const r=f.ref?('<div><a class="lnk" href="'+f.ref+'" target="_blank" rel="noopener">المرجع</a></div>'):'';
+  return '<div style="padding:8px 0;border-bottom:1px solid #2E2925">'+t+m+x+r+'</div>';
+}
+function paintSec(r){
+  const c=r.counts||{};
+  let h='<div class="score"><div class="ring" style="--p:'+Math.min(100,r.score||0)+'%"><i>'+r.score+'</i></div>'+
+    '<div><div style="font-weight:700">'+r.verdict+'</div><div class="muted">خطر '+c.risk+' • ملاحظات '+c.warn+' • تمام '+c.ok+'</div></div></div>';
+  h+='<div class="muted" style="margin-bottom:8px">'+r.note+'</div>';
+  if((r.steps||[]).length){
+    h+='<h2 style="margin-top:10px">خطوات النهاردة — بالترتيب</h2>';
+    h+=(r.steps||[]).map((s,i)=>'<div class="hrow"><span class="badge'+(s.sev==='risk'?' bad':'')+'">'+(i+1)+'</span><span class="d">'+s.fix+'</span></div>').join('');
+  }
+  ['risk','warn','ok'].forEach(sev=>{
+    const items=(r.findings||[]).filter(f=>f.sev===sev);
+    if(!items.length)return;
+    h+='<h2 style="margin-top:14px">'+sevLabel(sev)+' ('+items.length+')</h2>';
+    h+=items.map(f=>secCard(f,sev)).join('');
+  });
+  h+='<div style="margin-top:12px"><a class="lnk" href="/security/'+r.id+'">التقرير الكامل</a><a class="lnk" href="/security/'+r.id+'.pdf">تقرير PDF</a><a class="lnk" href="/api/security.csv">تصدير CSV</a></div>';
+  $('#xout').innerHTML=h;
+}
+async function loadSecHist(){
+  const j=await api('/api/seclist');
+  const rows=(j.items||[]).slice().reverse().slice(0,8);
+  $('#xhist').innerHTML=rows.length?rows.map(r=>{
+    const d=new Date((r.ts||0)*1000).toLocaleString('ar-EG',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+    const bad=(r.counts&&r.counts.risk)?' bad':'';
+    return '<div class="hrow"><span class="badge'+bad+'">'+(r.score===undefined?'—':r.score)+'</span><span class="d">'+d+'</span>'+
+      '<span class="n">'+r.verdict+'</span><a class="lnk" href="/security/'+r.id+'">تقرير</a><a class="lnk" href="/security/'+r.id+'.pdf">PDF</a></div>';
+  }).join(''):'<div class="muted">لسه مفيش فحوصات</div>';
+}
 const DAYS=['الأحد','الاتنين','الثلاثاء','الأربعاء','الخميس','الجمعة','السبت'];
 function wkGrid(list){
   let h='';
@@ -1817,6 +2420,31 @@ class H(BaseHTTPRequestHandler):
             out = dict(SCHED_DEFAULT)
             out.update(c if isinstance(c, dict) else {})
             self.send_json(out)
+        elif p == "/api/seclist":
+            lst = load_json(SECF, [])
+            self.send_json({"items": lst if isinstance(lst, list) else []})
+        elif p == "/api/security.csv":
+            data = security_csv().encode("utf-8")
+            self.send_bytes(data, "text/csv; charset=utf-8", 200,
+                            {"Content-Disposition": "attachment; filename=zahma-security.csv"})
+        elif p.startswith("/security/"):
+            sid = p.split("/")[-1]
+            is_pdf = sid.endswith(".pdf")
+            if is_pdf:
+                sid = sid[:-4]
+            lst = load_json(SECF, [])
+            rec = next((x for x in (lst if isinstance(lst, list) else []) if x.get("id") == sid), None)
+            if not rec:
+                self.send_html("<h3>مفيش فحص بالرقم ده</h3>", 404)
+            elif is_pdf:
+                data = sec_pdf(rec)
+                if not data:
+                    self.send_json({"error": "توليد PDF مش متاح"}, 500)
+                else:
+                    self.send_bytes(data, "application/pdf", 200,
+                                    {"Content-Disposition": "attachment; filename=zahma-security-%s.pdf" % sid})
+            else:
+                self.send_html(render_security(rec))
         elif p == "/api/measure":
             u = (parse_qs(urlsplit(self.path).query).get("url") or [""])[0].strip()
             if not u:
@@ -1867,6 +2495,18 @@ class H(BaseHTTPRequestHandler):
             if not u.startswith(("http://", "https://")):
                 u = "https://" + u
             self.send_json(scan_site(u))
+        elif p == "/api/security":
+            if not cfg.get("agree"):
+                self.send_json({"error": "لازم تأكد إنك بتفحص موقعك أو موقع مسموح لك بفحصه"})
+                return
+            res = security_scan((cfg.get("url") or "").strip())
+            if res.get("ok"):
+                lst = load_json(SECF, [])
+                if not isinstance(lst, list):
+                    lst = []
+                lst.append(res)
+                save_json(SECF, lst[-50:])
+            self.send_json(res)
         elif p == "/api/sites":
             name = (cfg.get("name") or "").strip()[:40]
             if not name:
