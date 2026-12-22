@@ -14,7 +14,7 @@ from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urldefrag, urljoin, urlsplit
 
-VERSION = "2.0"
+VERSION = "2.1"
 
 DEVICES = [
     ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "كمبيوتر"),
@@ -647,7 +647,7 @@ SLOTS = {"history.json": "hist", "schedule.json": "sched", "sites.json": "sites"
 _MEM = {}
 _MEM_LOCK = threading.Lock()
 _LAST_ERR = {"put": "", "get": ""}
-UA_APP = "Zahma/2.0"
+UA_APP = "AuraZahma/2.1"
 
 
 def _slot(p):
@@ -833,7 +833,7 @@ def notify_run(s):
     if not (TG_TOKEN and TG_CHAT):
         return False
     bad = s.get("errors", 0) > 0 and s.get("errors", 0) > 0.05 * max(1, s.get("requests", 1))
-    head = "زحمة: " + ("الموقع وقع" if bad else "الاختبار خلص")
+    head = "Aura Zahma: " + ("الموقع وقع" if bad else "الاختبار خلص")
     txt = "%s\n%s\nدرجة %s/١٠٠ • %s طلب • أخطاء %s • متوسط %s م.ث • أبطأ %s م.ث" % (
         head, s.get("url", ""), s.get("score", 0), fmt(s.get("requests", 0)),
         fmt(s.get("errors", 0)), s.get("avg_ms", 0), s.get("slowest_ms", 0))
@@ -1021,7 +1021,7 @@ def pdf_report(s, prev=None):
     c = canvas.Canvas(buf, pagesize=A4)
     y = H - 60
     c.setFont(font, 20)
-    c.drawRightString(W - 40, y, ar("زحمة - تقرير اختبار"))
+    c.drawRightString(W - 40, y, ar("Aura Zahma - تقرير اختبار"))
     y -= 26
     c.setFont(font, 10)
     c.drawRightString(W - 40, y, ar(s.get("url", "")))
@@ -1072,7 +1072,7 @@ def pdf_report(s, prev=None):
         c.drawRightString(W - 40, y, ar("مقارنة باللي قبله: %s%s م.ث في المتوسط" % ("+" if d >= 0 else "", round(d, 1))))
         y -= 18
     c.setFont(font, 9)
-    c.drawRightString(W - 40, 40, ar("اتعمل بـزحمة"))
+    c.drawRightString(W - 40, 40, ar("اتعمل بـ Aura Zahma"))
     c.showPage()
     c.save()
     return buf.getvalue()
@@ -1121,7 +1121,7 @@ def last7(url=""):
 
 
 INDEX = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>زحمة</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Aura Zahma</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#eef2f4;color:#12232b;font-family:"Segoe UI",Tahoma,system-ui,sans-serif;padding-bottom:40px}
@@ -1166,7 +1166,7 @@ th{font-size:11.5px;color:#5b7078}
 .hide{display:none}
 a.lnk{color:#0f766e;font-size:13px;margin-inline-end:12px;text-decoration:none;font-weight:600}
 </style></head><body>
-<header><b>زحمة</b><span class="sub" id="hdr">اختبار تحمّل + قياس</span></header>
+<header><b>Aura Zahma</b><span class="sub" id="hdr">اختبار تحمّل + قياس</span></header>
 <nav>
 <button class="on" data-t="test">اختبار</button>
 <button data-t="measure">قياس لينك</button>
@@ -1482,9 +1482,9 @@ def render_report(s, prev=None):
         d = (s.get("avg_ms") or 0) - (prev.get("avg_ms") or 0)
         cmp_html = '<div class="card">مقارنة باللي قبله: <b>%s%s م.ث</b> في متوسط الرد.</div>' % ("+" if d >= 0 else "", round(d, 1))
     return """<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>تقرير زحمة</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>تقرير Aura Zahma</title>
 <style>%s</style><div class="wrap">
-<h1>تقرير زحمة</h1><div class="sub">%s</div>
+<h1>تقرير Aura Zahma</h1><div class="sub">%s</div>
 <div class="card"><div class="big">%s<span style="font-size:16px;color:#5b7078"> / ١٠٠</span></div>
 <div>%s</div></div>
 <div class="card"><div class="stats">
@@ -1509,7 +1509,7 @@ def render_report(s, prev=None):
 
 
 KEY_PAGE = """<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>زحمة</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Aura Zahma</title>
 <style>body{margin:0;background:#0f1a20;color:#e8f1f4;font-family:"Segoe UI",Tahoma,sans-serif;
 display:flex;min-height:100vh;align-items:center;justify-content:center}
 .b{background:#16262e;padding:28px 22px;border-radius:18px;max-width:340px;text-align:center}
@@ -1517,7 +1517,7 @@ h1{margin:0 0 8px;font-size:22px}p{color:#9db4bd;font-size:14px;line-height:1.8;
 input{width:100%;padding:12px;border-radius:12px;border:1px solid #24404c;background:#0f1a20;color:#e8f1f4;
 font-size:15px;text-align:center;margin-bottom:10px}
 button{width:100%;padding:12px;border:0;border-radius:12px;background:#2C99D6;color:#04141c;font-weight:700}</style>
-<div class="b"><h1>زحمة</h1><p>الأداة محتاجة المفتاح الخاص بيها.</p>
+<div class="b"><h1>Aura Zahma</h1><p>الأداة محتاجة المفتاح الخاص بيها.</p>
 <form method="get" action="/"><input name="k" placeholder="المفتاح" autocomplete="off"><button>افتح</button></form></div></html>"""
 
 
@@ -1709,7 +1709,7 @@ def cli(args):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="زحمة")
+    ap = argparse.ArgumentParser(description="Aura Zahma")
     ap.add_argument("--port", type=int, default=int(os.environ.get("PORT") or 8080))
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--cli", action="store_true")
@@ -1732,7 +1732,7 @@ def main():
     srv.daemon_threads = True
     threading.Thread(target=sched_loop, daemon=True).start()
     threading.Thread(target=keepalive_loop, daemon=True).start()
-    print("زحمة شغالة على البورت %d" % a.port)
+    print("Aura Zahma شغالة على البورت %d" % a.port)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
