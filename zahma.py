@@ -395,7 +395,7 @@ def _hub_get(force=False):
     with _HUB_LOCK:
         if not force and _HUB_CACHE["data"] is not None and (now - _HUB_CACHE["t"]) < 5:
             return _HUB_CACHE["data"]
-    req = urllib.request.Request(HUB + "/state", headers={"x-zahma-key": HUB_KEY})
+    req = urllib.request.Request(HUB + "/state", headers={"x-zahma-key": HUB_KEY, "User-Agent": "Zahma/1.0", "Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=8) as r:
         data = json.loads(r.read().decode("utf-8") or "{}")
     if not isinstance(data, dict):
@@ -415,6 +415,8 @@ def _hub_put(payload):
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(HUB + "/state", data=body, method="POST",
                                  headers={"x-zahma-key": HUB_KEY,
+                                          "User-Agent": "Zahma/1.0",
+                                          "Accept": "application/json",
                                           "Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=8) as r:
