@@ -6,7 +6,7 @@
 تشغيل محلي: python3 zahma.py --port 8080
 """
 
-import argparse, calendar, csv, gzip, http.cookiejar, io, json, os, random, re, socket, ssl, sys, threading, time, uuid
+import argparse, calendar, csv, gzip, http.cookiejar, io, json, os, random, re, socket, ssl, struct, sys, threading, time, uuid
 import urllib.error, urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -14,7 +14,7 @@ from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urldefrag, urljoin, urlsplit
 
-VERSION = "3.0"
+VERSION = "4.0"
 
 DEVICES = [
     ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "كمبيوتر"),
@@ -707,7 +707,7 @@ ACCESS_KEY = (os.environ.get("ZAHMA_ACCESS_KEY") or "").strip()
 TG_TOKEN = (os.environ.get("ZAHMA_TG_TOKEN") or "").strip()
 TG_CHAT = (os.environ.get("ZAHMA_TG_CHAT") or "").strip()
 SLOTS = {"history.json": "hist", "schedule.json": "sched", "sites.json": "sites",
-         "security.json": "seclist"}
+         "security.json": "seclist", "audit.json": "audits"}
 _MEM = {}
 _MEM_LOCK = threading.Lock()
 _LAST_ERR = {"put": "", "get": ""}
@@ -753,6 +753,7 @@ HIST = os.path.join(BASE, "history.json")
 SCHED = os.path.join(BASE, "schedule.json")
 SITES = os.path.join(BASE, "sites.json")
 SECF = os.path.join(BASE, "security.json")
+AUDF = os.path.join(BASE, "audit.json")
 SCHED_DEFAULT = {"enabled": False, "days": 1, "time": "21:00", "url": "",
                  "visitors": 100, "duration": 60, "concurrency": 100,
                  "tz_offset_min": 120, "next_run": 0, "last_run": 0,
@@ -1755,6 +1756,543 @@ def render_security(r):
                    r.get("requests", 0), r.get("id", ""))
 
 
+# ---------- الفحص الشامل (٤.٠) ----------
+AUD_UA = "AuraZahma-Audit/4.0 (+https://zahma.onrender.com)"
+AUD_SECTIONS = [("speed", "السرعة", 30), ("security", "الأمان", 25), ("links", "اللينكات", 15),
+                ("seo", "السيو", 10), ("a11y", "الإتاحة", 10), ("images", "الصور", 5),
+                ("mobile", "الموبايل", 5)]
+AUD_PEN = {"risk": 22.0, "warn": 7.0}
+AUD_MAX_LINKS = 40
+AUD_MAX_EXT = 20
+
+
+class AuditParser(HTMLParser):
+    def __init__(self):
+        HTMLParser.__init__(self, convert_charrefs=True)
+        self.title = ""
+        self.desc = ""
+        self.lang = ""
+        self.viewport = ""
+        self.imgs = []
+        self.links = []
+        self.heads = []
+        self.inputs = 0
+        self.labels = 0
+        self.wide = 0
+        self._in_title = False
+        self._in_h = ""
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "html":
+            self.lang = (a.get("lang") or "").strip()
+        elif tag == "title":
+            self._in_title = True
+        elif tag == "meta":
+            nm = (a.get("name") or a.get("property") or "").lower()
+            if nm == "description":
+                self.desc = (a.get("content") or "").strip()
+            elif nm == "viewport":
+                self.viewport = (a.get("content") or "").strip()
+        elif tag == "img":
+            self.imgs.append({"src": a.get("src") or "", "alt": a.get("alt"),
+                              "w": a.get("width") or "", "h": a.get("height") or ""})
+        elif tag == "a":
+            href = (a.get("href") or "").strip()
+            if href:
+                self.links.append(href)
+        elif tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            self.heads.append(int(tag[1]))
+            self._in_h = tag
+        elif tag == "label":
+            self.labels += 1
+        elif tag == "input":
+            if (a.get("type") or "").lower() not in ("hidden", "submit", "button", "checkbox", "radio"):
+                self.inputs += 1
+        elif tag == "style":
+            pass
+        st = (a.get("style") or "").lower()
+        m = re.search(r"width\s*:\s*(\d{3,4})\s*px", st)
+        if m and int(m.group(1)) >= 500:
+            self.wide += 1
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self._in_title = False
+        if tag == self._in_h:
+            self._in_h = ""
+
+    def handle_data(self, data):
+        if self._in_title:
+            self.title += data
+
+
+def _aud_get(url, timeout=8, limit=200000):
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler())
+    req = urllib.request.Request(url, method="GET", headers={
+        "User-Agent": AUD_UA, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+        "Accept-Encoding": "identity"})
+    t0 = time.perf_counter()
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            ttfb = (time.perf_counter() - t0) * 1000.0
+            data = r.read(limit)
+            return r.status, dict((k.lower(), v) for k, v in r.headers.items()), data, None, \
+                (time.perf_counter() - t0) * 1000.0, ttfb
+    except urllib.error.HTTPError as e:
+        try:
+            data = e.read(limit)
+        except Exception:
+            data = b""
+        hd = dict((k.lower(), v) for k, v in (e.headers.items() if e.headers else []))
+        return e.code, hd, data, None, (time.perf_counter() - t0) * 1000.0, 0.0
+    except Exception as e:
+        return 0, {}, b"", type(e).__name__ + ": " + str(e)[:100], (time.perf_counter() - t0) * 1000.0, 0.0
+
+
+def _img_dims(b):
+    try:
+        if b[:8] == b"\x89PNG\r\n\x1a\n" and len(b) >= 24:
+            return struct.unpack(">II", b[16:24])
+        if b[:6] in (b"GIF87a", b"GIF89a") and len(b) >= 10:
+            return struct.unpack("<HH", b[6:10])
+        if b[:2] == b"\xff\xd8":
+            i = 2
+            while i < len(b) - 9:
+                if b[i] != 0xFF:
+                    i += 1
+                    continue
+                mk = b[i + 1]
+                if mk in (0xC0, 0xC1, 0xC2, 0xC3):
+                    h, w = struct.unpack(">HH", b[i + 5:i + 9])
+                    return (w, h)
+                ln = struct.unpack(">H", b[i + 2:i + 4])[0]
+                i += 2 + ln
+        if b[:4] == b"RIFF" and b[8:12] == b"WEBP" and len(b) >= 30:
+            if b[12:16] == b"VP8X":
+                w = int.from_bytes(b[24:27], "little") + 1
+                h = int.from_bytes(b[27:30], "little") + 1
+                return (w, h)
+    except Exception:
+        pass
+    return None
+
+
+def audit_site(url, max_pages=5):
+    """فحص شامل: سرعة، أمان، لينكات، سيو، إتاحة، صور، موبايل — من قراءة واحدة للصفحات."""
+    u = (url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        u = "https://" + u.lstrip("/")
+    sp = urlsplit(u)
+    host = sp.hostname or ""
+    if not host or "." not in host:
+        return {"error": "اللينك مش صحيح - لازم يبقى زي https://example.com"}
+    base = sp.scheme + "://" + sp.netloc
+    try:
+        max_pages = max(1, min(int(max_pages or 5), 10))
+    except Exception:
+        max_pages = 5
+    F = dict((k, []) for k, _l, _w in AUD_SECTIONS)
+
+    def add(sec, sev, title, meaning="", fix=""):
+        if any(f["title"] == title for f in F[sec]):
+            return
+        F[sec].append({"sev": sev, "title": title, "meaning": meaning, "fix": fix})
+
+    pages, seen, queue, nreq = [], set(), [u], 0
+    t0 = time.time()
+    while queue and len(pages) < max_pages and nreq < 25 and (time.time() - t0) < 40:
+        cur = queue.pop(0)
+        ck = cur.rstrip("/") or cur
+        if ck in seen:
+            continue
+        seen.add(ck)
+        st, hd, body, err, _rms, ttfb = _aud_get(cur)
+        nreq += 1
+        if err or not st:
+            if not pages:
+                return {"error": "مش قادر أوصل للموقع: " + (err or "مفيش رد")}
+            continue
+        if st >= 400:
+            if not pages:
+                if st in (401, 403, 429):
+                    return {"error": "الموقع حجب الفحص (كود %s) — جرّب بعد شوية أو من شبكة تانية" % st}
+                return {"error": "الموقع رد بكود %s على الصفحة الأولى" % st}
+            continue
+        ctype = (hd.get("content-type") or "").lower()
+        if "html" not in ctype:
+            continue
+        p = AuditParser()
+        try:
+            p.feed(body.decode("utf-8", "ignore"))
+        except Exception:
+            pass
+        pages.append({"url": cur, "status": st, "ms": round(_rms, 1), "ttfb": round(ttfb, 1),
+                      "bytes": len(body), "title": p.title.strip(), "desc": p.desc,
+                      "lang": p.lang, "viewport": p.viewport, "heads": p.heads,
+                      "imgs": p.imgs, "links": p.links, "inputs": p.inputs, "labels": p.labels,
+                      "wide": p.wide})
+        for href in p.links:
+            if len(queue) + len(pages) >= max_pages * 3:
+                break
+            nu = urldefrag(urljoin(cur, href))[0]
+            if same_site(base, nu) and is_page_link(nu) and (nu.rstrip("/") or nu) not in seen and nu not in queue:
+                queue.append(nu)
+
+    if not pages:
+        return {"error": "مفيش صفحة HTML اتقرأت من اللينك ده"}
+
+    # ---- السيو ----
+    for pg in pages:
+        short = pg["url"].replace(base, "") or "/"
+        if not pg["title"]:
+            add("seo", "warn", "صفحة من غير عنوان (title): " + short,
+                "العنوان هو اللي بيظهر في جوجل وفي تاب المتصفح.",
+                "حط <title> فيه ٥٠–٦٠ حرف بيوصف الصفحة.")
+        elif len(pg["title"]) > 65:
+            add("seo", "warn", "العنوان طويل: " + short,
+                "العنوان %d حرف، وجوجل بيقطع بعد ~٦٠." % len(pg["title"]),
+                "قصّر العنوان لـ٦٠ حرف وخلي الكلمة المهمة في الأول.")
+        if not pg["desc"]:
+            add("seo", "warn", "صفحة من غير وصف (meta description): " + short,
+                "الوصف هو الجملة اللي بتظهر تحت العنوان في نتيجة البحث.",
+                'حط <meta name="description" content="..."> فيه ١٢٠–١٦٠ حرف.')
+        h1 = [h for h in pg["heads"] if h == 1]
+        if not h1:
+            add("seo", "warn", "صفحة من غير H1: " + short, "العنوان الرئيسي للصفحة ناقص.",
+                "حط <h1> واحد في كل صفحة يوصف محتواها.")
+        elif len(h1) > 1:
+            add("seo", "warn", "أكتر من H1 في صفحة: " + short, "فيه %d عناوين H1." % len(h1),
+                "سيب H1 واحد وخلي الباقي H2/H3.")
+    rob_st, rob_hd, rob_b, rob_e, _m, _t = _aud_get(base + "/robots.txt", timeout=6, limit=20000)
+    nreq += 1
+    if rob_st == 200:
+        add("seo", "ok", "robots.txt موجود", "", "")
+    else:
+        add("seo", "warn", "مفيش robots.txt", "ملف robots.txt بيقول لمحركات البحث إيه اللي يتفهرس.",
+            "ضيف /robots.txt فيه سطر Allow: / وسطر Sitemap.")
+    sm_st, sm_hd, sm_b, sm_e, _m2, _t2 = _aud_get(base + "/sitemap.xml", timeout=6, limit=60000)
+    nreq += 1
+    if sm_st == 200 and b"<urlset" in (sm_b or b"").lower()[:3000]:
+        cnt = (sm_b or b"").lower().count(b"<url>")
+        add("seo", "ok", "sitemap.xml موجود (%d لينك)" % cnt, "", "")
+    else:
+        add("seo", "warn", "مفيش sitemap.xml", "خريطة الموقع بتساعد جوجل يلاقي صفحاتك.",
+            "طلّع sitemap.xml وحدّثه تلقائي، وحطه في robots.txt.")
+
+    # ---- الإتاحة ----
+    for pg in pages:
+        short = pg["url"].replace(base, "") or "/"
+        if not pg["lang"]:
+            add("a11y", "warn", "الصفحة من غير lang: " + short,
+                "قارئ الشاشة مش عارف لغة الصفحة، والنطق بيطلع غلط.",
+                'حط <html lang="ar" dir="rtl"> (أو en لو الموقع إنجليزي).')
+        noalt = [i for i in pg["imgs"] if i.get("alt") is None]
+        if noalt:
+            add("a11y", "warn", "%d صورة من غير alt في %s" % (len(noalt), short),
+                "قارئ الشاشة مش هيقول إيه في الصورة.",
+                'ضيف alt وصفي لكل صورة (أو alt="" لو الصورة زينة).')
+        if pg["inputs"] and pg["labels"] < pg["inputs"]:
+            add("a11y", "warn", "حقول من غير label في " + short,
+                "%d حقل و%s label بس." % (pg["inputs"], pg["labels"]),
+                "اربط كل حقل بـ<label for> أو aria-label.")
+        prev = 0
+        for h in pg["heads"]:
+            if prev and h - prev > 1:
+                add("a11y", "warn", "ترتيب عناوين بينط في " + short,
+                    "العناوين بتنط من H%d لـH%d." % (prev, h),
+                    "رتّب العناوين بالتدريج H1 ثم H2 ثم H3.")
+                break
+            prev = h
+
+    # ---- الصور ----
+    imgs_all, img_bytes, nodim = [], 0, 0
+    for pg in pages:
+        for im in pg["imgs"][:12]:
+            if not im["src"] or im["src"].startswith("data:"):
+                continue
+            nu = urldefrag(urljoin(pg["url"], im["src"]))[0]
+            imgs_all.append(nu)
+            if not (im.get("w") and im.get("h")):
+                nodim += 1
+    uniq = list(dict.fromkeys(imgs_all))[:12]
+    heavy = []
+    for iu in uniq:
+        if nreq >= 45 or (time.time() - t0) > 50:
+            break
+        st, hd, bb, err, _ms, _t = _aud_get(iu, timeout=6, limit=8192)
+        nreq += 1
+        if err or st != 200:
+            continue
+        try:
+            sz = int(hd.get("content-length") or len(bb))
+        except Exception:
+            sz = len(bb)
+        img_bytes += sz
+        d = _img_dims(bb or b"")
+        heavy.append({"url": iu, "bytes": sz, "w": d[0] if d else 0, "h": d[1] if d else 0})
+    heavy.sort(key=lambda x: -x["bytes"])
+    if img_bytes > 2097152:
+        add("images", "warn", "صور الصفحات تقيلة: %.1f م.ب" % (img_bytes / 1048576.0),
+            "مجموع %d صورة في أول %d صفحات." % (len(heavy), len(pages)),
+            "اضغط الصور (WebP) وصغّرها للمقاس اللي بتظهر بيه فعلاً.")
+    if nodim:
+        add("images", "warn", "%d صورة من غير أبعاد مكتوبة" % nodim,
+            "من غير width وheight الصفحة بتقفز وانت بتحمّل (CLS).",
+            "حط width وheight لكل <img>.")
+    if not any(f["sev"] != "ok" for f in F["images"]):
+        add("images", "ok", "صور الصفحات خفيفة وبأبعاد", "", "")
+
+    # ---- الموبايل ----
+    no_vp = [p for p in pages if not p["viewport"]]
+    if no_vp:
+        add("mobile", "warn", "صفحة من غير viewport meta: " + (no_vp[0]["url"].replace(base, "") or "/"),
+            "من غيرها الموبايل بيصغّر الصفحة كلها ويبان زي الديسكتوب.",
+            'حط <meta name="viewport" content="width=device-width,initial-scale=1">.')
+    wide = sum(p["wide"] for p in pages)
+    if wide:
+        add("mobile", "warn", "%d عنصر بعرض ثابت كبير (تقديري)" % wide,
+            "فيه عناصر بعرض ثابت ≥٥٠٠px في الستايل المضمّن، وممكن تعمل تمرير أفقي على الموبايل. "
+            "ده تقدير من الـHTML — إحنا مش بننفّذ جافاسكريبت ولا بنرندر الصفحة.",
+            "استخدم max-width:100% أو نسب مئوية بدل العرض الثابت.")
+    if not no_vp and not wide:
+        add("mobile", "ok", "viewport مظبوط ومفيش عرض ثابت كبير", "", "")
+
+    # ---- اللينكات ----
+    all_links, ext = [], []
+    for pg in pages:
+        for href in pg["links"]:
+            if href.startswith(("#", "mailto:", "tel:", "javascript:")):
+                continue
+            nu = urldefrag(urljoin(pg["url"], href))[0]
+            if same_site(base, nu):
+                if is_page_link(nu):
+                    all_links.append(nu)
+            elif nu.startswith("http"):
+                ext.append(nu)
+    inner = list(dict.fromkeys(all_links))[:AUD_MAX_LINKS]
+    outer = list(dict.fromkeys(ext))[:20]
+    broken, checked = [], 0
+    for lu in inner + outer:
+        if nreq >= 60 or (time.time() - t0) > 55:
+            break
+        st, hd, bb, err, _ms, _t = _aud_get(lu, timeout=6, limit=4096)
+        nreq += 1
+        checked += 1
+        if err or not st or st >= 400:
+            broken.append({"url": lu, "status": st or 0, "error": (err or "")[:60]})
+    if broken:
+        sev = "risk" if len(broken) >= 3 else "warn"
+        add("links", sev, "%d لينك مكسور من %d" % (len(broken), checked),
+            "أول واحد: %s (كود %s)" % (broken[0]["url"][:90], broken[0]["status"] or "مفيش رد"),
+            "صلّح اللينكات دي أو شيلها — اللينك المكسور بيطرد الزائر وبيضر السيو.")
+    elif checked == 0:
+        add("links", "ok", "مفيش لينكات داخلية في الصفحات اللي اتقرأت", "", "")
+    else:
+        add("links", "ok", "كل اللينكات شغالة (%d لينك)" % checked, "", "")
+
+    # ---- السرعة ----
+    speed_score = None
+    hist = load_json(HIST, [])
+    if isinstance(hist, list):
+        for rec in reversed(hist):
+            if rec.get("url") in (base, base + "/", u) and isinstance(rec.get("score"), int):
+                speed_score = rec["score"]
+                break
+    mv = measure(u)
+    if mv.get("error"):
+        add("speed", "warn", "مش قادر أقيس سرعة الصفحة", mv.get("error", ""), "")
+    else:
+        add("speed", "ok", "أول بايت %s • تحميل كامل %s" % (ms(mv.get("open_ms", 0)), ms(mv.get("full_ms") or mv.get("open_ms", 0))), "", "")
+        if speed_score is None:
+            pts = 100.0
+            pts -= min(40.0, max(0.0, ((mv.get("open_ms") or 0) - 300.0) / 25.0))
+            pts -= min(40.0, max(0.0, (((mv.get("full_ms") or 0) - 1500.0) / 200.0)))
+            speed_score = max(0, int(round(pts)))
+
+    # ---- الأمان ----
+    sec = security_scan(base)
+    sec_score = sec.get("score", 0) if sec.get("ok") else 0
+    for f in (sec.get("findings") or []):
+        if f.get("sev") != "ok":
+            add("security", f.get("sev", "warn"), f.get("title", ""), f.get("meaning", ""), f.get("fix", ""))
+    if sec.get("ok") and not [f for f in F["security"] if f["sev"] != "ok"]:
+        add("security", "ok", "إعدادات الأمان سليمة", "", "")
+
+    # ---- الدرجات ----
+    scores = {}
+    for key, label, w in AUD_SECTIONS:
+        if key == "speed":
+            scores[key] = int(speed_score or 0)
+            continue
+        if key == "security":
+            scores[key] = int(sec_score or 0)
+            continue
+        pts = 100.0
+        for f in F[key]:
+            pts -= AUD_PEN.get(f["sev"], 0.0)
+        scores[key] = max(0, int(round(pts)))
+    overall = 0.0
+    for key, label, w in AUD_SECTIONS:
+        overall += scores[key] * w / 100.0
+    overall = int(round(overall))
+    allf = []
+    for key, label, w in AUD_SECTIONS:
+        for f in F[key]:
+            if f["sev"] != "ok":
+                allf.append(dict(f, section=label, weight=w))
+    allf.sort(key=lambda x: (0 if x["sev"] == "risk" else 1, -x["weight"]))
+    steps, _per, _seen_fix = [], {}, set()
+    for f in allf:
+        if _per.get(f["section"], 0) >= 2:
+            continue
+        _fk = (f["section"], (f.get("fix") or "")[:30])
+        if _fk in _seen_fix:
+            continue
+        _seen_fix.add(_fk)
+        _per[f["section"]] = _per.get(f["section"], 0) + 1
+        steps.append({"title": f["title"], "fix": f["fix"], "sev": f["sev"], "section": f["section"]})
+        if len(steps) >= 5:
+            break
+    has_risk = any(f["sev"] == "risk" for f in allf)
+    if has_risk:
+        verdict = "فيه خطر"
+    elif overall < 85 or allf:
+        verdict = "فيه ملاحظات"
+    else:
+        verdict = "آمن"
+    js_heavy = sum(1 for p in pages if len(p.get("title", "")) == 0 and p.get("heads") == [])
+    return {"ok": True, "id": uuid.uuid4().hex[:8], "ts": int(time.time()), "url": base,
+            "pages": [{"url": p["url"], "status": p["status"], "ms": p["ms"], "bytes": p["bytes"],
+                       "title": p["title"]} for p in pages],
+            "scores": scores, "overall": overall, "verdict": verdict,
+            "sections": [{"key": k, "label": l, "weight": w, "score": scores[k],
+                          "findings": F[k]} for k, l, w in AUD_SECTIONS],
+            "steps": steps, "requests": nreq, "elapsed": round(time.time() - t0, 1),
+            "images": {"count": len(heavy), "bytes": img_bytes, "heaviest": heavy[:3]},
+            "links": {"checked": checked, "broken": broken[:10]},
+            "security": {"score": sec_score, "verdict": sec.get("verdict", ""), "id": sec.get("id", "")},
+            "note": "فحص شامل من قراءة HTML واحدة: مفيش تنفيذ جافاسكريبت ولا رندر، فالنتايج بتاعة "
+                    "السيو/الإتاحة/الموبايل تقديرية على المواقع اللي بترندر بالكلاينت، وده مكتوب صريح هنا."}
+
+
+AUD_STATE = {"state": "idle", "id": "", "result": None, "error": ""}
+
+
+def audit_csv():
+    lst = load_json(AUDF, [])
+    if not isinstance(lst, list):
+        lst = []
+    keys = [k for k, _l, _w in AUD_SECTIONS]
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["time", "url", "overall", "verdict"] + keys + ["pages", "requests", "elapsed"])
+    for r in lst:
+        sc = r.get("scores") or {}
+        w.writerow([time.strftime("%Y-%m-%d %H:%M", time.localtime(r.get("ts") or 0)), r.get("url", ""),
+                    r.get("overall", ""), r.get("verdict", "")] +
+                   [sc.get(k, "") for k in keys] +
+                   [len(r.get("pages") or []), r.get("requests", 0), r.get("elapsed", 0)])
+    return "\ufeff" + out.getvalue()
+
+
+def aud_pdf(r):
+    try:
+        from reportlab.pdfgen import canvas
+        from reportlab.lib.pagesizes import A4
+    except Exception:
+        return None
+    _fp, font, _ok = _pdf_font()
+    ar = _ar_func()
+    buf = io.BytesIO()
+    W, H = A4
+    c = canvas.Canvas(buf, pagesize=A4)
+    y = H - 60
+    c.setFont(font, 20)
+    c.drawRightString(W - 40, y, ar("Aura Zahma - فحص شامل"))
+    y -= 24
+    c.setFont(font, 10)
+    c.drawRightString(W - 40, y, ar(str(r.get("url", ""))[:80]))
+    y -= 14
+    c.drawRightString(W - 40, y, ar(time.strftime("%Y-%m-%d %H:%M", time.localtime(r.get("ts") or time.time()))))
+    y -= 26
+    c.setFont(font, 26)
+    c.drawRightString(W - 40, y, ar("%s / 100" % r.get("overall", 0)))
+    y -= 22
+    c.setFont(font, 14)
+    c.drawRightString(W - 40, y, ar(str(r.get("verdict", ""))))
+    y -= 26
+
+    def line(txt, size=10, gap=15, indent=0):
+        nonlocal y
+        if y < 70:
+            c.showPage()
+            y = H - 60
+        c.setFont(font, size)
+        c.drawRightString(W - 40 - indent, y, ar(str(txt)[:110]))
+        y -= gap
+
+    line("درجات الأقسام", 13, 20)
+    for s in (r.get("sections") or []):
+        line("%s: %s/100 (وزن %s%%)" % (s.get("label"), s.get("score"), s.get("weight")), 11, 16)
+    y -= 6
+    line("أهم ٥ خطوات النهاردة", 13, 20)
+    for i, st in enumerate(r.get("steps") or []):
+        line("%d. %s" % (i + 1, st.get("fix", "")), 10, 15)
+        line("   (" + str(st.get("section", "")) + ")", 9, 14)
+    y -= 6
+    line("حدود الفحص", 13, 20)
+    line(str(r.get("note", "")), 9, 13)
+    line("صفحات اتقرأت: %s • طلبات: %s • زمن: %s ث" %
+         (len(r.get("pages") or []), r.get("requests", 0), r.get("elapsed", 0)), 9, 13)
+    c.setFont(font, 9)
+    c.drawRightString(W - 40, 40, ar("اتعمل بـ Aura Zahma"))
+    c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
+def render_audit(r):
+    sc = r.get("scores") or {}
+    rows = "".join('<div class="stat"><span>%s (%s%%)</span><b>%s</b></div>'
+                   % (esc(s.get("label", "")), s.get("weight", ""), s.get("score", 0))
+                   for s in (r.get("sections") or []))
+    steps = "".join('<div style="display:flex;gap:10px;padding:9px 0;border-bottom:1px solid #eef3f5">'
+                    '<b style="color:%s;min-width:18px">%d</b><div>%s<div style="color:#5b7078;font-size:12px">%s</div></div></div>'
+                    % ("#b91c1c" if st.get("sev") == "risk" else "#92400e", i + 1,
+                       esc(st.get("fix", "")), esc(st.get("section", "")))
+                    for i, st in enumerate(r.get("steps") or [])) or \
+        '<div style="color:#0f766e">مفيش حاجة مستعجلة — كل الأقسام عدّت.</div>'
+    secs = ""
+    for s in (r.get("sections") or []):
+        items = [f for f in (s.get("findings") or []) if f.get("sev") != "ok"]
+        oks = [f for f in (s.get("findings") or []) if f.get("sev") == "ok"]
+        body = "".join('<div style="padding:8px 0;border-bottom:1px solid #eef3f5">'
+                       '<b style="color:%s">%s</b><div style="color:#334155;margin-top:3px">%s</div>'
+                       '<div style="margin-top:3px"><b>الإصلاح:</b> %s</div></div>'
+                       % ("#b91c1c" if f.get("sev") == "risk" else "#92400e",
+                          esc(f.get("title", "")), esc(f.get("meaning", "")), esc(f.get("fix", "")))
+                       for f in items)
+        body += "".join('<div style="color:#0f766e;padding:6px 0">✔ %s</div>' % esc(f.get("title", "")) for f in oks)
+        secs += '<div class="card"><h2>%s — %s/100</h2>%s</div>' % (esc(s.get("label", "")), s.get("score", 0), body or "—")
+    pages = "".join('<div style="padding:6px 0;border-bottom:1px solid #eef3f5;word-break:break-all" dir="ltr">%s</div>'
+                    % esc(p.get("url", "")) for p in (r.get("pages") or []))
+    return """<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>فحص شامل - Aura Zahma</title>
+<style>%s</style><div class="wrap">
+<h1>فحص شامل</h1><div class="sub" dir="ltr" style="text-align:right">%s</div>
+<div class="card"><div class="big">%s<span style="font-size:16px;color:#5b7078"> / ١٠٠</span></div>
+<div><b>%s</b></div>
+<div style="color:#5b7078;font-size:13px;margin-top:6px">%s</div></div>
+<div class="card"><h2>درجات الأقسام</h2><div class="stats">%s</div></div>
+<div class="card"><h2>أهم ٥ خطوات النهاردة</h2>%s</div>
+%s
+<div class="card"><h2>الصفحات اللي اتقرأت</h2>%s</div>
+<div class="card"><a href="/audit/%s.pdf">تقرير PDF</a> • <a href="/api/audit.csv">تصدير CSV</a> • <a href="/">رجوع</a></div>
+</div></html>""" % (REPORT_CSS, esc(r.get("url", "")), r.get("overall", 0), esc(r.get("verdict", "")),
+                   esc(r.get("note", "")), rows, steps, secs, pages, r.get("id", ""))
+
+
 INDEX = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Aura Zahma</title>
 <style>
@@ -1819,6 +2357,7 @@ table.cmp td,table.cmp th{white-space:normal;overflow-wrap:anywhere;padding:7px 
 <button data-t="measure">قياس لينك</button>
 <button data-t="scan">العناصر</button>
 <button data-t="hist">السجل</button>
+<button data-t="audit">فحص شامل</button>
 <button data-t="sec">الأمان</button>
 <button data-t="sched">الجدول</button>
 </nav>
@@ -1925,6 +2464,21 @@ table.cmp td,table.cmp th{white-space:normal;overflow-wrap:anywhere;padding:7px 
   <div class="card"><div id="hist"></div></div>
 </section>
 
+<section id="tab-audit" class="hide">
+  <div class="card">
+    <h2>فحص شامل</h2>
+    <label>لينك الموقع</label>
+    <input id="aurl" placeholder="https://example.com" dir="ltr">
+    <label>عدد الصفحات اللي تتقرا</label>
+    <select id="apages"><option value="3">٣ صفحات</option><option value="5" selected>٥ صفحات</option><option value="10">١٠ صفحات</option></select>
+    <button class="go" id="ago">افحص الموقع</button>
+    <div class="muted" style="margin-top:8px">الفحص بيقرا HTML بس — مفيش تنفيذ جافاسكريبت ولا رندر، فالسيو والإتاحة والموبايل تقديريين على المواقع اللي بترندر بالكلاينت، والكلام ده مكتوب في التقرير نفسه.</div>
+    <div class="muted" id="awarn" style="margin-top:8px"></div>
+  </div>
+  <div class="card hide" id="aout"></div>
+  <div class="card"><h2>آخر الفحوصات</h2><div id="ahist"></div></div>
+</section>
+
 <section id="tab-sec" class="hide">
   <div class="card">
     <h2>فحص الأمان</h2>
@@ -1966,8 +2520,9 @@ let runId=null,timer=null;
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('nav button').forEach(x=>x.classList.remove('on'));
   b.classList.add('on');
-  ['test','measure','scan','hist','sec','sched'].forEach(t=>$('#tab-'+t).classList.toggle('hide',t!==b.dataset.t));
+  ['test','measure','scan','audit','hist','sec','sched'].forEach(t=>$('#tab-'+t).classList.toggle('hide',t!==b.dataset.t));
   if(b.dataset.t==='hist')loadHist();
+  if(b.dataset.t==='audit')loadAuditHist();
   if(b.dataset.t==='sec')loadSecHist();
   if(b.dataset.t==='sched')loadSched();
 });
@@ -2153,6 +2708,50 @@ window.cmpRun=async()=>{
   $('#cmpout').innerHTML=h;
 };
 $('#cmpgo').onclick=cmpRun;
+$('#ago').onclick=async()=>{
+  const u=$('#aurl').value.trim();
+  if(!u){$('#awarn').textContent='اكتب لينك الموقع';$('#awarn').className='err';return;}
+  $('#awarn').textContent='';$('#aout').classList.remove('hide');
+  $('#aout').innerHTML='<div class="muted">بيفحص… ممكن ياخد لحد دقيقة</div>';
+  $('#ago').disabled=true;
+  const r=await api('/api/audit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:u,pages:+$('#apages').value||5})});
+  if(r.error){$('#aout').innerHTML='<div class="err">'+r.error+'</div>';$('#ago').disabled=false;return;}
+  const t=setInterval(async()=>{
+    const s=await api('/api/audit/status');
+    if(s.state==='running')return;
+    clearInterval(t);$('#ago').disabled=false;
+    if(s.state==='error'){$('#aout').innerHTML='<div class="err">'+(s.error||'حصلت مشكلة')+'</div>';return;}
+    paintAudit(s.result);loadAuditHist();
+  },2000);
+};
+function paintAudit(r){
+  const rows=(r.sections||[]).map(s=>'<div class="stat"><span>'+s.label+' ('+s.weight+'%)</span><b>'+s.score+'</b></div>').join('');
+  let h='<div class="score"><div class="ring" style="--p:'+Math.min(100,r.overall||0)+'%"><i>'+r.overall+'</i></div>'+
+    '<div><div style="font-weight:700">'+r.verdict+'</div><div class="muted">'+r.requests+' طلب • '+r.elapsed+' ث • '+((r.pages||[]).length)+' صفحة</div></div></div>';
+  h+='<div class="stats">'+rows+'</div>';
+  h+='<div class="muted" style="margin-top:8px">'+r.note+'</div>';
+  if((r.steps||[]).length){
+    h+='<h2 style="margin-top:12px">أهم ٥ خطوات النهاردة</h2>';
+    h+=(r.steps||[]).map((s,i)=>'<div class="hrow"><span class="badge'+(s.sev==='risk'?' bad':'')+'">'+(i+1)+'</span><span class="d">'+s.fix+'<div class="muted">'+s.section+'</div></span></div>').join('');
+  }
+  (r.sections||[]).forEach(s=>{
+    const items=(s.findings||[]).filter(f=>f.sev!=='ok');
+    if(!items.length)return;
+    h+='<h2 style="margin-top:14px">'+s.label+' — '+s.score+'/100</h2>';
+    h+=items.map(f=>secCard(f,f.sev)).join('');
+  });
+  h+='<div style="margin-top:12px"><a class="lnk" href="/audit/'+r.id+'">التقرير الكامل</a><a class="lnk" href="/audit/'+r.id+'.pdf">تقرير PDF</a><a class="lnk" href="/api/audit.csv">تصدير CSV</a></div>';
+  $('#aout').innerHTML=h;
+}
+async function loadAuditHist(){
+  const j=await api('/api/auditlist');
+  const rows=(j.items||[]).slice().reverse().slice(0,8);
+  $('#ahist').innerHTML=rows.length?rows.map(r=>{
+    const d=new Date((r.ts||0)*1000).toLocaleString('ar-EG',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+    const bad=(r.verdict==='فيه خطر')?' bad':'';
+    return '<div class="hrow"><span class="badge'+bad+'">'+(r.overall===undefined?'—':r.overall)+'</span><span class="d">'+d+'</span><span class="n">'+r.verdict+'</span><a class="lnk" href="/audit/'+r.id+'">تقرير</a><a class="lnk" href="/audit/'+r.id+'.pdf">PDF</a></div>';
+  }).join(''):'<div class="muted">لسه مفيش فحوصات</div>';
+}
 $('#xgo').onclick=async()=>{
   const u=$('#xurl').value.trim();
   if(!u){$('#xwarn').textContent='اكتب لينك الموقع';$('#xwarn').className='err';return;}
@@ -2462,6 +3061,34 @@ class H(BaseHTTPRequestHandler):
             out = dict(SCHED_DEFAULT)
             out.update(c if isinstance(c, dict) else {})
             self.send_json(out)
+        elif p == "/api/audit/status":
+            self.send_json({"state": AUD_STATE["state"], "id": AUD_STATE["id"],
+                            "error": AUD_STATE["error"], "result": AUD_STATE["result"]})
+        elif p == "/api/auditlist":
+            lst = load_json(AUDF, [])
+            self.send_json({"items": lst if isinstance(lst, list) else []})
+        elif p == "/api/audit.csv":
+            data = audit_csv().encode("utf-8")
+            self.send_bytes(data, "text/csv; charset=utf-8", 200,
+                            {"Content-Disposition": "attachment; filename=zahma-audit.csv"})
+        elif p.startswith("/audit/"):
+            aid = p.split("/")[-1]
+            is_pdf = aid.endswith(".pdf")
+            if is_pdf:
+                aid = aid[:-4]
+            lst = load_json(AUDF, [])
+            rec = next((x for x in (lst if isinstance(lst, list) else []) if x.get("id") == aid), None)
+            if not rec:
+                self.send_html("<h3>مفيش فحص بالرقم ده</h3>", 404)
+            elif is_pdf:
+                data = aud_pdf(rec)
+                if not data:
+                    self.send_json({"error": "توليد PDF مش متاح"}, 500)
+                else:
+                    self.send_bytes(data, "application/pdf", 200,
+                                    {"Content-Disposition": "attachment; filename=zahma-audit-%s.pdf" % aid})
+            else:
+                self.send_html(render_audit(rec))
         elif p == "/api/seclist":
             lst = load_json(SECF, [])
             self.send_json({"items": lst if isinstance(lst, list) else []})
@@ -2537,6 +3164,33 @@ class H(BaseHTTPRequestHandler):
             if not u.startswith(("http://", "https://")):
                 u = "https://" + u
             self.send_json(scan_site(u))
+        elif p == "/api/audit":
+            if AUD_STATE["state"] == "running":
+                self.send_json({"error": "فيه فحص شامل شغال دلوقتي - استنى يخلص"})
+                return
+            u = (cfg.get("url") or "").strip()
+            if not u:
+                self.send_json({"error": "اكتب لينك الموقع"})
+                return
+            aid = uuid.uuid4().hex[:8]
+            AUD_STATE.update({"state": "running", "id": aid, "result": None, "error": ""})
+
+            def _run_audit():
+                try:
+                    res = audit_site(u, cfg.get("pages") or 5)
+                    if res.get("ok"):
+                        lst = load_json(AUDF, [])
+                        if not isinstance(lst, list):
+                            lst = []
+                        lst.append(res)
+                        save_json(AUDF, lst[-40:])
+                        AUD_STATE.update({"state": "done", "result": res})
+                    else:
+                        AUD_STATE.update({"state": "error", "error": res.get("error", "حصلت مشكلة")})
+                except Exception as e:
+                    AUD_STATE.update({"state": "error", "error": type(e).__name__ + ": " + str(e)[:120]})
+            threading.Thread(target=_run_audit, daemon=True).start()
+            self.send_json({"ok": True, "id": aid})
         elif p == "/api/security":
             if not cfg.get("agree"):
                 self.send_json({"error": "لازم تأكد إنك بتفحص موقعك أو موقع مسموح لك بفحصه"})
