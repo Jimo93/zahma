@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""أداة اختبار الزوار - زوار محاكاة بيدخلوا الموقع ويتصرفوا زي الناس.
+"""زحمة - اختبار تحمّل بزوار محاكاة + قياس أي لينك.
 
-تشغيل:  python3 visitors.py
-بعدين من Cloud Shell: Web Preview -> Change port -> 8080
-
-اختبار سريع من غير صفحة:
-  python3 visitors.py --cli --url https://example.com --visitors 20 --duration 30
+التشغيل على Render: python3 zahma.py  (البورت من متغير PORT)
+تشغيل محلي: python3 zahma.py --port 8080
 """
 
-import argparse, gzip, http.cookiejar, json, os, random, sys, threading, time, uuid
+import argparse, csv, gzip, http.cookiejar, io, json, os, random, re, sys, threading, time, uuid
 import urllib.error, urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -17,29 +14,40 @@ from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urldefrag, urljoin, urlsplit
 
-VERSION = "1.0"
+VERSION = "2.0"
 
-UAS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
-    "Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
-    "Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+DEVICES = [
+    ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "كمبيوتر"),
+    ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36", "كمبيوتر"),
+    ("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0", "كمبيوتر"),
+    ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", "موبايل"),
+    ("Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36", "موبايل"),
+    ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36", "موبايل"),
+    ("Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", "تابلت"),
 ]
 
 ASSET_EXT = (".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif",
              ".ico", ".woff", ".woff2", ".ttf", ".avif", ".mp4", ".webm", ".pdf", ".json")
-MAX_ASSETS = 60          # أقصى عدد ملفات بتتحمّل مع الصفحة الواحدة
-MAX_CSS_REFS = 15        # أقصى خطوط/صور بتتحمّل من داخل ملف CSS
-PAGES_RANGE = (2, 5)     # كل زائر بيفتح كام صفحة
-READ_RANGE = (2.0, 7.0)  # ثواني القراءة بين صفحة وصفحة
+VIDEO_EXT = (".mp4", ".webm", ".mov", ".m4v")
+MAX_ASSETS = 60
+MAX_CSS_REFS = 15
+PAGES_RANGE = (2, 5)
+READ_RANGE = (2.0, 7.0)
 REQ_TIMEOUT = 30
 
+RISKY_WORDS = ("submit", "send", "order", "book", "buy", "reserve", "delete", "remove", "signup",
+               "sign up", "register", "login", "log in", "logout", "sign out", "pay", "checkout",
+               "subscribe", "unsubscribe", "confirm", "purchase", "apply", "donate", "upload",
+               "إرسال", "ارسال", "احجز", "اطلب", "اشتري", "شراء", "حذف", "مسح", "تسجيل",
+               "دخول", "خروج", "اشتراك", "دفع", "تأكيد", "حفظ", "احفظ", "تقديم", "تبرع", "رفع")
+RISKY_PATHS = ("/login", "/signin", "/signup", "/register", "/logout", "/signout", "/checkout",
+               "/cart", "/order", "/admin", "/delete", "/remove", "/account", "/pay", "/subscribe",
+               "/unsubscribe", "/wp-admin", "/wp-login")
 
-def hget(opener, url):
+
+def hget(opener, url, ua=None, timeout=None):
     headers = {
-        "User-Agent": random.choice(UAS),
+        "User-Agent": ua or random.choice(DEVICES)[0],
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "ar,en-US;q=0.8,en;q=0.7",
         "Accept-Encoding": "gzip",
@@ -49,14 +57,15 @@ def hget(opener, url):
     req = urllib.request.Request(url, headers=headers, method="GET")
     t0 = time.perf_counter()
     try:
-        with opener.open(req, timeout=REQ_TIMEOUT) as r:
+        with opener.open(req, timeout=timeout or REQ_TIMEOUT) as r:
             data = r.read()
             if (r.headers.get("Content-Encoding") or "").lower() == "gzip":
                 try:
                     data = gzip.decompress(data)
                 except Exception:
                     pass
-            return r.status, (time.perf_counter() - t0) * 1000.0, len(data), (r.headers.get("Content-Type") or ""), data, None
+            return (r.status, (time.perf_counter() - t0) * 1000.0, len(data),
+                    (r.headers.get("Content-Type") or ""), data, None)
     except urllib.error.HTTPError as e:
         try:
             e.read()
@@ -69,21 +78,29 @@ def hget(opener, url):
 
 
 class PageParser(HTMLParser):
+    """بيطلّع لينكات، ملفات، أزرار، فورمات، وأقسام من الصفحة."""
+
     def __init__(self):
         HTMLParser.__init__(self, convert_charrefs=True)
-        self.links, self.assets = [], []
+        self.links = []
+        self.assets = []
+        self.buttons = []
+        self.forms = []
+        self.sections = []
+        self._open = None
+        self._text = []
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
-        if tag == "a":
-            if a.get("href"):
-                self.links.append(a["href"])
-        elif tag == "link":
-            if a.get("href"):
-                self.assets.append(a["href"])
-        elif tag == "script":
-            if a.get("src"):
-                self.assets.append(a["src"])
+        if tag in ("a", "button", "h1", "h2", "h3"):
+            self._open = tag
+            self._text = []
+        if tag == "a" and a.get("href"):
+            self.links.append(a["href"])
+        elif tag == "link" and a.get("href"):
+            self.assets.append(a["href"])
+        elif tag == "script" and a.get("src"):
+            self.assets.append(a["src"])
         elif tag == "img":
             for k in ("src", "data-src", "data-original"):
                 if a.get(k):
@@ -100,9 +117,37 @@ class PageParser(HTMLParser):
                 first = a["srcset"].split(",")[0].strip().split(" ")[0]
                 if first:
                     self.assets.append(first)
-        elif tag == "video":
-            if a.get("poster"):
-                self.assets.append(a["poster"])
+        elif tag == "video" and a.get("poster"):
+            self.assets.append(a["poster"])
+        elif tag in ("button",) or a.get("role") == "button":
+            self.buttons.append({
+                "url": a.get("data-href") or a.get("data-url") or a.get("formaction") or "",
+                "id": a.get("id") or "", "cls": a.get("class") or "", "type": a.get("type") or "",
+            })
+        elif tag == "input" and (a.get("type") or "").lower() in ("submit", "button"):
+            self.buttons.append({"url": a.get("formaction") or "", "id": a.get("id") or "",
+                                 "cls": a.get("class") or "", "type": a.get("type") or ""})
+        elif tag == "form":
+            self.forms.append({"action": a.get("action") or "", "method": (a.get("method") or "get").lower(),
+                               "id": a.get("id") or ""})
+        elif tag in ("section", "header", "footer", "main", "nav") or (a.get("id") and tag in ("div", "article")):
+            self.sections.append({"tag": tag, "id": a.get("id") or "", "cls": (a.get("class") or "")[:60]})
+
+    def handle_data(self, data):
+        if self._open and len(self._text) < 8:
+            t = data.strip()
+            if t:
+                self._text.append(t)
+
+    def handle_endtag(self, tag):
+        if tag == self._open and tag in ("a", "button", "h1", "h2", "h3"):
+            label = " ".join(self._text).strip()[:80]
+            if tag == "a" and self.links:
+                pass
+            elif tag == "button" and self.buttons:
+                self.buttons[-1]["label"] = label
+            self._open = None
+            self._text = []
 
 
 def same_site(base, url):
@@ -116,6 +161,29 @@ def same_site(base, url):
 def is_page_link(url):
     p = urlsplit(url).path.lower()
     return not p.endswith(ASSET_EXT)
+
+
+def risky(url, label=""):
+    """أي حاجة بتعمل تغيير (إرسال/حجز/تسجيل/حذف) ممنوع نضغطها."""
+    t = (label or "").lower()
+    u = (url or "").lower()
+    if any(w in t for w in RISKY_WORDS):
+        return True
+    if any(w in u for w in RISKY_PATHS):
+        return True
+    return False
+
+
+def clickable(url, label=""):
+    """هل ينفع نعتبر اللينك/الزرار ضغطة آمنة؟"""
+    if not url:
+        return False
+    u = url.strip()
+    if u.startswith(("javascript:", "mailto:", "tel:", "#")):
+        return False
+    if risky(u, label):
+        return False
+    return True
 
 
 class Stats(object):
@@ -140,6 +208,10 @@ class Stats(object):
         self.visitors_done = 0
         self.visitors_active = 0
         self.active_samples = []
+        self.page_full = {}          # url -> زمن التحميل الكامل
+        self.heaviest = {"url": "", "bytes": 0, "ms": 0.0}
+        self.slowest_asset = {"url": "", "bytes": 0, "ms": 0.0}
+        self.devices = Counter()
 
     def add(self, url, status, ms, size, err, is_page=False):
         with self.lock:
@@ -154,6 +226,10 @@ class Stats(object):
                     self.page_hits[urlsplit(url).path or "/"] += 1
                 except Exception:
                     pass
+            if size > self.heaviest["bytes"]:
+                self.heaviest = {"url": url[:160], "bytes": size, "ms": round(ms, 1)}
+            if ms > self.slowest_asset["ms"]:
+                self.slowest_asset = {"url": url[:160], "bytes": size, "ms": round(ms, 1)}
             if err or status == 0 or status >= 400:
                 self.errors += 1
                 key = err.split(":")[0] if err else "HTTP " + str(status)
@@ -170,7 +246,8 @@ class Stats(object):
 
 
 class Run(object):
-    def __init__(self, url, visitors, duration, concurrency, trigger="manual"):
+    def __init__(self, url, visitors, duration, concurrency, trigger="manual", opts=None):
+        opts = opts or {}
         self.id = uuid.uuid4().hex[:8]
         self.trigger = trigger
         self.fin_evt = threading.Event()
@@ -190,25 +267,49 @@ class Run(object):
         self.lock = threading.Lock()
         self.known_pages = [self.url]
         self.threads = []
+        self.mix_devices = bool(opts.get("mix_devices", True))
+        self.kbps = int(opts.get("kbps") or 0)
+        self.targets = [t for t in (opts.get("targets") or []) if t]
+        self.assets_filter = set(opts.get("assets") or [])
+        self.do_clicks = bool(opts.get("clicks", True))
+
+    def device(self):
+        if self.mix_devices:
+            return random.choice(DEVICES)
+        return DEVICES[0]
+
+    def throttle(self, size):
+        if not self.kbps:
+            return
+        secs = (size * 8.0) / (self.kbps * 1000.0)
+        if secs > 0:
+            time.sleep(min(3.0, secs))
 
     # ---------- محاكاة الزائر ----------
     def visit(self):
         st = self.stats
+        ua, kind = self.device()
         with self.lock:
             st.visitors_started += 1
             st.visitors_active += 1
+            st.devices[kind] += 1
         try:
             opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
             time.sleep(random.uniform(0, 1.2))
-            with self.lock:
-                first = self.url if (random.random() < 0.75 or len(self.known_pages) < 2) else random.choice(self.known_pages)
-            url = first
+            if self.targets:
+                url = random.choice(self.targets)
+            elif random.random() < 0.75 or len(self.known_pages) < 2:
+                url = self.url
+            else:
+                url = random.choice(self.known_pages)
             seen = set()
             npages = random.randint(*PAGES_RANGE)
             for i in range(npages):
                 if self.stop_evt.is_set():
                     break
-                status, ms, size, ctype, body, err = hget(opener, url)
+                t_start = time.perf_counter()
+                status, ms, size, ctype, body, err = hget(opener, url, ua)
+                self.throttle(size)
                 st.add(url, status, ms, size, err, is_page=True)
                 seen.add(url)
                 nxt = None
@@ -227,14 +328,36 @@ class Run(object):
                         u = urldefrag(urljoin(url, l.strip()))[0]
                         if same_site(self.url, u) and is_page_link(u):
                             links.append(u)
+                    if self.assets_filter:
+                        assets = [a for a in assets if a in self.assets_filter] or []
                     assets = list(dict.fromkeys(assets))[:MAX_ASSETS]
-                    futs = [self.asset_pool.submit(self.load_asset, opener, u) for u in assets]
+                    futs = [self.asset_pool.submit(self.load_asset, opener, u, ua) for u in assets]
                     for f in futs:
                         try:
                             f.result(timeout=90)
                         except Exception:
                             pass
-                    fresh = [l for l in dict.fromkeys(links) if l not in seen]
+                    full_ms = (time.perf_counter() - t_start) * 1000.0
+                    with st.lock:
+                        if full_ms > st.page_full.get(url, 0):
+                            st.page_full[url] = round(full_ms, 1)
+                    # الضغط: لينكات + أزرار ليها لينك + فورمات GET بس، وكلها آمنة
+                    cands = []
+                    if self.do_clicks:
+                        for l in links:
+                            if clickable(l):
+                                cands.append(l)
+                        for b in p.buttons:
+                            if b.get("url"):
+                                u = urldefrag(urljoin(url, b["url"]))[0]
+                                if same_site(self.url, u) and is_page_link(u) and clickable(u, b.get("label", "")):
+                                    cands.append(u)
+                        for f in p.forms:
+                            if f.get("method") == "get" and f.get("action"):
+                                u = urldefrag(urljoin(url, f["action"]))[0]
+                                if same_site(self.url, u) and clickable(u):
+                                    cands.append(u)
+                    fresh = [c for c in dict.fromkeys(cands) if c not in seen]
                     if fresh:
                         nxt = random.choice(fresh)
                         with self.lock:
@@ -251,22 +374,22 @@ class Run(object):
                 st.visitors_done += 1
             self.sem.release()
 
-    def load_asset(self, opener, url):
-        status, ms, size, ctype, body, err = hget(opener, url)
+    def load_asset(self, opener, url, ua=None):
+        status, ms, size, ctype, body, err = hget(opener, url, ua)
+        self.throttle(size)
         self.stats.add(url, status, ms, size, err)
         if body and "css" in (ctype or "") and len(body) < 800_000:
             try:
                 txt = body.decode("utf-8", "ignore")
             except Exception:
                 return
-            import re
             refs = re.findall(r"url\(\s*['\"]?([^'\")]+)['\"]?\s*\)", txt)[:MAX_CSS_REFS]
             for r in refs:
                 if r.startswith("data:"):
                     continue
                 u = urldefrag(urljoin(url, r))[0]
                 if same_site(self.url, u):
-                    s2, m2, z2, c2, b2, e2 = hget(opener, u)
+                    s2, m2, z2, c2, b2, e2 = hget(opener, u, ua)
                     self.stats.add(u, s2, m2, z2, e2)
 
     # ---------- التشغيل ----------
@@ -307,6 +430,10 @@ class Run(object):
         except Exception:
             pass
         self.save_history()
+        try:
+            notify_run(self.snap())
+        except Exception:
+            pass
 
     def save_history(self):
         s = self.snap()
@@ -316,7 +443,8 @@ class Run(object):
                "requests": s["requests"], "pages": s["pages"], "errors": s["errors"],
                "slowest_ms": s["slowest_ms"], "avg_ms": s["avg_ms"], "p95": s["p95"],
                "rps": s["rps"], "elapsed": s["elapsed"], "trigger": s["trigger"],
-               "state": s["state"], "snap": s}
+               "state": s["state"], "score": s["score"], "full_avg_ms": s["full_avg_ms"],
+               "snap": s}
         h = load_json(HIST, [])
         if not isinstance(h, list):
             h = []
@@ -340,7 +468,10 @@ class Run(object):
             return times[min(len(times) - 1, int(round((p / 100.0) * (len(times) - 1))))]
         now = int(time.time())
         series = [st.per_sec.get(now - k, 0) for k in range(59, -1, -1)]
-        return {
+        full = sorted(st.page_full.items(), key=lambda kv: -kv[1])
+        full_vals = [v for _, v in st.page_full.items()]
+        full_avg = round(sum(full_vals) / float(len(full_vals)), 1) if full_vals else 0.0
+        out = {
             "id": self.id, "state": self.state, "url": self.url,
             "visitors": self.visitors, "duration": self.duration, "concurrency": self.concurrency,
             "elapsed": round(el, 1), "stop_reason": self.stop_reason,
@@ -360,28 +491,163 @@ class Run(object):
             "err_samples": st.err_samples,
             "err_kinds": dict(st.err_kinds.most_common(6)),
             "series": series,
+            "full_avg_ms": full_avg,
+            "slowest_pages": [{"url": u, "ms": v} for u, v in full[:5]],
+            "heaviest": st.heaviest,
+            "slowest_asset": st.slowest_asset,
+            "devices": dict(st.devices),
+            "opts": {"mix_devices": self.mix_devices, "kbps": self.kbps,
+                     "clicks": self.do_clicks, "targets": len(self.targets)},
         }
+        out["score"] = score_of(out)
+        return out
 
 
-CURRENT = {"run": None}
-RUNS = {}
+def score_of(s):
+    """درجة من ١٠٠: أخطاء + سرعة الرد + أبطأ ٥٪ + زمن التحميل الكامل."""
+    pts = 100.0
+    req = max(1, s.get("requests") or 1)
+    err_rate = (s.get("errors") or 0) / float(req)
+    pts -= min(45.0, err_rate * 180.0)
+    pts -= min(20.0, max(0.0, ((s.get("avg_ms") or 0) - 300.0) / 45.0))
+    pts -= min(15.0, max(0.0, ((s.get("p95") or 0) - 900.0) / 120.0))
+    pts -= min(20.0, max(0.0, ((s.get("full_avg_ms") or 0) - 1500.0) / 250.0))
+    return max(0, int(round(pts)))
 
-BASE = os.path.dirname(os.path.abspath(__file__))
-HIST = os.path.join(BASE, "history.json")
-SCHED = os.path.join(BASE, "schedule.json")
-SCHED_DEFAULT = {"enabled": False, "days": 1, "time": "21:00", "url": "",
-                 "visitors": 100, "duration": 60, "concurrency": 100,
-                 "tz_offset_min": 120, "next_run": 0, "last_run": 0,
-                 "plan_enabled": False, "plan": [], "plan_last": ""}
+
+def scan_site(url, max_pages=6):
+    """بيلف الموقع ويطلّع قايمة العناصر اللي ينفع تختبر."""
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    ua = DEVICES[0][0]
+    seen, queue = set(), [url]
+    pages, elements = [], []
+    while queue and len(seen) < max_pages:
+        cur = queue.pop(0)
+        if cur in seen:
+            continue
+        seen.add(cur)
+        status, ms, size, ctype, body, err = hget(opener, cur, ua, timeout=20)
+        pages.append({"url": cur, "status": status, "ms": round(ms, 1), "bytes": size, "error": err or ""})
+        if not body or "html" not in (ctype or ""):
+            continue
+        p = PageParser()
+        try:
+            p.feed(body.decode("utf-8", "ignore"))
+        except Exception:
+            pass
+        base_path = urlsplit(cur).path or "/"
+        for l in p.links:
+            u = urldefrag(urljoin(cur, l.strip()))[0]
+            if same_site(url, u) and is_page_link(u):
+                if clickable(u):
+                    elements.append({"kind": "لينك", "url": u, "label": "", "page": base_path,
+                                     "safe": True, "note": ""})
+                else:
+                    elements.append({"kind": "لينك", "url": u, "label": "", "page": base_path,
+                                     "safe": False, "note": "بيغيّر حاجة (تسجيل/حجز/إرسال) - مش هيتضغط"})
+                if u not in seen and len(queue) < 40:
+                    queue.append(u)
+        for a in p.assets:
+            u = urldefrag(urljoin(cur, a.strip()))[0]
+            if same_site(url, u):
+                elements.append({"kind": "ملف", "url": u, "label": "", "page": base_path,
+                                 "safe": True, "note": ""})
+        for b in p.buttons:
+            lab = (b.get("label") or "").strip()[:60]
+            u = urldefrag(urljoin(cur, b["url"]))[0] if b.get("url") else ""
+            if u and same_site(url, u):
+                ok = clickable(u, lab)
+                elements.append({"kind": "زرار", "url": u, "label": lab, "page": base_path,
+                                 "safe": ok, "note": "" if ok else "بيغيّر حاجة - مش هيتضغط"})
+            else:
+                elements.append({"kind": "زرار", "url": "", "label": lab, "page": base_path,
+                                 "safe": False, "note": "زرار بيعمل شغل بجافاسكريبت - محتاج متصفح"})
+        for f in p.forms:
+            act = urldefrag(urljoin(cur, f["action"]))[0] if f.get("action") else cur
+            elements.append({"kind": "فورم", "url": act, "label": f.get("method", "get"), "page": base_path,
+                             "safe": False, "note": "الفورمات مش بتتبعت - مش بنعمل أي إرسال"})
+        for s in p.sections[:30]:
+            elements.append({"kind": "قسم", "url": "", "label": (s.get("id") or s.get("cls") or s.get("tag"))[:50],
+                             "page": base_path, "safe": False, "note": "قسم في الصفحة - بيتم قياسه مع الصفحة"})
+    # تنظيف التكرار
+    uniq, seen_keys = [], set()
+    for e in elements:
+        key = (e["kind"], e["url"], e["label"])
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        e["id"] = str(abs(hash(key)) % 10**10)
+        uniq.append(e)
+    return {"pages": pages, "elements": uniq[:400]}
+
+
+def measure(url):
+    """قياس لينك واحد: زمن الفتح، الحجم، ولو فيديو ملف مباشر زمن بداية التشغيل."""
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    ua = DEVICES[0][0]
+    t0 = time.perf_counter()
+    status, ms, size, ctype, body, err = hget(opener, url, ua, timeout=40)
+    out = {"url": url, "status": status, "error": err or "", "content_type": ctype,
+           "open_ms": round(ms, 1), "bytes": size, "kind": "صفحة"}
+    if err:
+        return out
+    low = url.lower()
+    if (ctype or "").startswith("video/") or low.split("?")[0].endswith(VIDEO_EXT):
+        out["kind"] = "فيديو ملف مباشر"
+        out["play_ms"] = round(ms, 1)          # أول بايت اتقرأ = بداية التشغيل
+        out["note"] = "الزمن ده لحد ما الملف بدأ ينزل. التشغيل الفعلي بيعتمد على سرعة النت عند المشاهد."
+        return out
+    if "html" in (ctype or ""):
+        p = PageParser()
+        try:
+            p.feed(body.decode("utf-8", "ignore"))
+        except Exception:
+            pass
+        assets = []
+        for a in p.assets:
+            u = urldefrag(urljoin(url, a.strip()))[0]
+            if same_site(url, u):
+                assets.append(u)
+        assets = list(dict.fromkeys(assets))[:40]
+        total = size
+        slowest = {"url": "", "ms": 0.0}
+        heaviest = {"url": "", "bytes": 0}
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            futs = {ex.submit(hget, opener, u, ua, 20): u for u in assets}
+            for f, u in futs.items():
+                try:
+                    s2, m2, z2, c2, b2, e2 = f.result(timeout=30)
+                except Exception:
+                    continue
+                if e2:
+                    continue
+                total += z2
+                if m2 > slowest["ms"]:
+                    slowest = {"url": u, "ms": round(m2, 1)}
+                if z2 > heaviest["bytes"]:
+                    heaviest = {"url": u, "bytes": z2}
+        out["assets"] = len(assets)
+        out["total_bytes"] = total
+        out["full_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        out["slowest_asset"] = slowest
+        out["heaviest_asset"] = heaviest
+        out["note"] = "لو اللينك صفحة فيها فيديو جوه مشغل (تيك توك/فيسبوك/يوتيوب) مش بنقيس زمن تشغيل الفيديو نفسه."
+    else:
+        out["note"] = "ملف مباشر - الزمن لحد ما نزل."
+    return out
 
 
 # ---------- التخزين: Cloudflare KV عن طريق hub، وملف محلي كاحتياطي ----------
 HUB = (os.environ.get("ZAHMA_HUB") or "").rstrip("/")
 HUB_KEY = (os.environ.get("ZAHMA_HUB_KEY") or "").strip()
 ACCESS_KEY = (os.environ.get("ZAHMA_ACCESS_KEY") or "").strip()
-SLOTS = {"history.json": "hist", "schedule.json": "sched"}
-_HUB_CACHE = {"t": 0.0, "data": None}
-_HUB_LOCK = threading.Lock()
+TG_TOKEN = (os.environ.get("ZAHMA_TG_TOKEN") or "").strip()
+TG_CHAT = (os.environ.get("ZAHMA_TG_CHAT") or "").strip()
+SLOTS = {"history.json": "hist", "schedule.json": "sched", "sites.json": "sites"}
+_MEM = {}
+_MEM_LOCK = threading.Lock()
+_LAST_ERR = {"put": "", "get": ""}
+UA_APP = "Zahma/2.0"
 
 
 def _slot(p):
@@ -391,22 +657,15 @@ def _slot(p):
 def _hub_get(force=False):
     if not HUB:
         return None
-    now = time.time()
-    with _HUB_LOCK:
-        if not force and _HUB_CACHE["data"] is not None and (now - _HUB_CACHE["t"]) < 5:
-            return _HUB_CACHE["data"]
-    req = urllib.request.Request(HUB + "/state", headers={"x-zahma-key": HUB_KEY, "User-Agent": "Zahma/1.0", "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=8) as r:
-        data = json.loads(r.read().decode("utf-8") or "{}")
-    if not isinstance(data, dict):
-        data = {}
-    with _HUB_LOCK:
-        _HUB_CACHE["data"] = data
-        _HUB_CACHE["t"] = now
-    return data
-
-
-_LAST_ERR = {"put": "", "get": ""}
+    req = urllib.request.Request(HUB + "/state", headers={"x-zahma-key": HUB_KEY,
+                                                          "User-Agent": UA_APP, "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as r:
+            data = json.loads(r.read().decode("utf-8") or "{}")
+    except Exception as e:
+        _LAST_ERR["get"] = type(e).__name__ + ": " + str(e)[:160]
+        raise
+    return data if isinstance(data, dict) else {}
 
 
 def _hub_put(payload):
@@ -414,50 +673,26 @@ def _hub_put(payload):
         return False
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(HUB + "/state", data=body, method="POST",
-                                 headers={"x-zahma-key": HUB_KEY,
-                                          "User-Agent": "Zahma/1.0",
+                                 headers={"x-zahma-key": HUB_KEY, "User-Agent": UA_APP,
                                           "Accept": "application/json",
                                           "Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=8) as r:
-            ok = r.status == 200
+            return r.status == 200
     except Exception as e:
-        _LAST_ERR["put"] = type(e).__name__ + ": " + str(e)[:200]
+        _LAST_ERR["put"] = type(e).__name__ + ": " + str(e)[:160]
         raise
-    if ok:
-        with _HUB_LOCK:
-            if isinstance(_HUB_CACHE["data"], dict):
-                _HUB_CACHE["data"].update(payload)
-                _HUB_CACHE["t"] = time.time()
-    return ok
 
 
-def upcoming_wakes(cfg, now=None, count=6):
-    """أقرب المواعيد اللي المنبّه لازم يصحّي الخدمة عندها."""
-    now = now or time.time()
-    out = []
-    try:
-        if cfg.get("enabled") and cfg.get("url"):
-            nr = float(cfg.get("next_run") or 0)
-            out.append(int(nr if nr > now else sched_next(cfg, now)))
-        if cfg.get("plan_enabled") and cfg.get("url") and isinstance(cfg.get("plan"), list):
-            hours = sorted({int(e.get("h", -1)) for e in cfg["plan"]
-                            if int(e.get("v", 0) or 0) > 0 and 0 <= int(e.get("h", -1)) <= 23})
-            off = int(cfg.get("tz_offset_min", 120)) * 60
-            lt = time.gmtime(now + off)
-            day_start = (now + off) - (lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec)
-            for d in range(0, 3):
-                for h in hours:
-                    t = day_start + d * 86400 + h * 3600 - off
-                    if t > now + 30:
-                        out.append(int(t))
-    except Exception:
-        pass
-    return sorted(set(out))[:count]
-
-
-_MEM = {}
-_MEM_LOCK = threading.Lock()
+BASE = os.path.dirname(os.path.abspath(__file__))
+HIST = os.path.join(BASE, "history.json")
+SCHED = os.path.join(BASE, "schedule.json")
+SITES = os.path.join(BASE, "sites.json")
+SCHED_DEFAULT = {"enabled": False, "days": 1, "time": "21:00", "url": "",
+                 "visitors": 100, "duration": 60, "concurrency": 100,
+                 "tz_offset_min": 120, "next_run": 0, "last_run": 0,
+                 "plan_enabled": False, "plan": [], "plan_last": "",
+                 "weekly": [], "kbps": 0, "mix_devices": True, "clicks": True}
 
 
 def load_json(p, default):
@@ -509,20 +744,110 @@ def save_json(p, obj):
 
 
 def sched_next(cfg, now=None):
+    """أقرب معاد من الجدول اليومي أو الأسبوعي."""
     now = now or time.time()
     off = int(cfg.get("tz_offset_min", 120)) * 60
-    days = max(1, int(cfg.get("days", 1)))
+    best = 0
+    if cfg.get("enabled") and cfg.get("url"):
+        days = max(1, int(cfg.get("days", 1)))
+        try:
+            hh, mm = [int(x) for x in str(cfg.get("time", "21:00")).split(":")[:2]]
+        except Exception:
+            hh, mm = 21, 0
+        lt = time.gmtime(now + off)
+        day_start = (now + off) - (lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec)
+        target = day_start + hh * 3600 + mm * 60
+        if target <= now + 30:
+            target += days * 86400
+        best = int(target - off)
+    weekly = cfg.get("weekly") or []
+    if isinstance(weekly, list):
+        for w in weekly:
+            try:
+                if not w.get("on"):
+                    continue
+                hh, mm = [int(x) for x in str(w.get("time", "21:00")).split(":")[:2]]
+                wd = int(w.get("d", 0)) % 7
+            except Exception:
+                continue
+            lt = time.gmtime(now + off)
+            day_start = (now + off) - (lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec)
+            cur_wd = (lt.tm_wday + 1) % 7          # 0 = الأحد
+            for k in range(0, 8):
+                cand_day = day_start + k * 86400
+                cand = cand_day + hh * 3600 + mm * 60
+                cw = (cur_wd + k) % 7
+                if cw != wd:
+                    continue
+                if cand > now + 30:
+                    t = int(cand - off)
+                    best = t if (not best or t < best) else best
+                    break
+    return best
+
+
+def upcoming_wakes(cfg, now=None, count=8):
+    now = now or time.time()
+    out = []
     try:
-        hh, mm = [int(x) for x in str(cfg.get("time", "21:00")).split(":")[:2]]
+        nr = int(sched_next(cfg, now) or 0)
+        if nr > now:
+            out.append(nr)
+        if cfg.get("plan_enabled") and cfg.get("url") and isinstance(cfg.get("plan"), list):
+            hours = sorted({int(e.get("h", -1)) for e in cfg["plan"]
+                            if int(e.get("v", 0) or 0) > 0 and 0 <= int(e.get("h", -1)) <= 23})
+            off = int(cfg.get("tz_offset_min", 120)) * 60
+            lt = time.gmtime(now + off)
+            day_start = (now + off) - (lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec)
+            for d in range(0, 3):
+                for h in hours:
+                    t = day_start + d * 86400 + h * 3600 - off
+                    if t > now + 30:
+                        out.append(int(t))
     except Exception:
-        hh, mm = 21, 0
-    now_s = now + off
-    lt = time.gmtime(now_s)
-    day_start = now_s - (lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec)
-    target = day_start + hh * 3600 + mm * 60
-    if target <= now_s + 30:
-        target += days * 86400
-    return target - off
+        pass
+    return sorted(set(out))[:count]
+
+
+def weekly_visitors(cfg, now=None):
+    """عدد الزوار المجدولين للساعة الحالية من الجدول الأسبوعي (0 لو مفيش)."""
+    now = now or time.time()
+    off = int(cfg.get("tz_offset_min", 120)) * 60
+    lt = time.gmtime(now + off)
+    cur_wd = (lt.tm_wday + 1) % 7
+    for w in cfg.get("weekly") or []:
+        try:
+            if not w.get("on") or int(w.get("d", -1)) % 7 != cur_wd:
+                continue
+            hh, mm = [int(x) for x in str(w.get("time", "21:00")).split(":")[:2]]
+        except Exception:
+            continue
+        if lt.tm_hour == hh and lt.tm_min >= mm and lt.tm_min < mm + 10:
+            return int(w.get("visitors", 0) or 0), "%04d-%02d-%02dT%02d%02d" % (
+                lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour, mm)
+    return 0, ""
+
+
+def notify_run(s):
+    """إشعار تليجرام لما الاختبار يخلص أو الموقع يقع."""
+    if not (TG_TOKEN and TG_CHAT):
+        return False
+    bad = s.get("errors", 0) > 0 and s.get("errors", 0) > 0.05 * max(1, s.get("requests", 1))
+    head = "زحمة: " + ("الموقع وقع" if bad else "الاختبار خلص")
+    txt = "%s\n%s\nدرجة %s/١٠٠ • %s طلب • أخطاء %s • متوسط %s م.ث • أبطأ %s م.ث" % (
+        head, s.get("url", ""), s.get("score", 0), fmt(s.get("requests", 0)),
+        fmt(s.get("errors", 0)), s.get("avg_ms", 0), s.get("slowest_ms", 0))
+    if s.get("stop_reason"):
+        txt += "\n" + s["stop_reason"]
+    try:
+        data = json.dumps({"chat_id": TG_CHAT, "text": txt}).encode("utf-8")
+        req = urllib.request.Request("https://api.telegram.org/bot" + TG_TOKEN + "/sendMessage",
+                                     data=data, method="POST",
+                                     headers={"Content-Type": "application/json", "User-Agent": UA_APP})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.status == 200
+    except Exception:
+        return False
 
 
 def sched_loop():
@@ -530,24 +855,37 @@ def sched_loop():
     while True:
         try:
             cfg = load_json(SCHED, dict(SCHED_DEFAULT))
+            now = time.time()
+            cur = CURRENT.get("run")
+            busy = bool(cur and cur.state == "running")
             if cfg.get("enabled") and cfg.get("url"):
-                now = time.time()
-                if not cfg.get("next_run"):
+                nr = float(cfg.get("next_run") or 0)
+                if not nr:
                     cfg["next_run"] = sched_next(cfg, now)
                     save_json(SCHED, cfg)
-                elif now >= float(cfg.get("next_run") or 0):
-                    cur = CURRENT.get("run")
-                    if not (cur and cur.state == "running"):
-                        start_run({"url": cfg.get("url"), "visitors": cfg.get("visitors"),
-                                   "duration": cfg.get("duration"), "concurrency": cfg.get("concurrency"),
-                                   "trigger": "scheduled"})
-                        cfg["last_run"] = int(now)
-                        cfg["next_run"] = sched_next(cfg, now)
-                        save_json(SCHED, cfg)
+                elif now >= nr and not busy:
+                    start_run({"url": cfg.get("url"), "visitors": cfg.get("visitors"),
+                               "duration": cfg.get("duration"), "concurrency": cfg.get("concurrency"),
+                               "trigger": "scheduled", "kbps": cfg.get("kbps"),
+                               "mix_devices": cfg.get("mix_devices", True), "clicks": cfg.get("clicks", True)})
+                    cfg["last_run"] = int(now)
+                    cfg["next_run"] = sched_next(cfg, now + 60)
+                    save_json(SCHED, cfg)
+            # الجدول الأسبوعي
+            if cfg.get("url") and isinstance(cfg.get("weekly"), list):
+                want, key = weekly_visitors(cfg, now)
+                if want > 0 and cfg.get("weekly_last") != key and not busy:
+                    start_run({"url": cfg.get("url"), "visitors": want,
+                               "duration": min(3600, int(cfg.get("duration") or 60)),
+                               "concurrency": cfg.get("concurrency"), "trigger": "weekly",
+                               "kbps": cfg.get("kbps"), "mix_devices": cfg.get("mix_devices", True),
+                               "clicks": cfg.get("clicks", True)})
+                    cfg["weekly_last"] = key
+                    cfg["last_run"] = int(now)
+                    save_json(SCHED, cfg)
             # الخطة بالساعات
             if cfg.get("plan_enabled") and isinstance(cfg.get("plan"), list) and cfg.get("url"):
                 off = int(cfg.get("tz_offset_min", 120)) * 60
-                now = time.time()
                 lt = time.gmtime(now + off)
                 key = "%04d-%02d-%02dT%02d" % (lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour)
                 if cfg.get("plan_last") != key:
@@ -560,11 +898,11 @@ def sched_loop():
                             pass
                     if want > 0:
                         remaining = 3600 - (lt.tm_min * 60 + lt.tm_sec)
-                        cur = CURRENT.get("run")
-                        if remaining >= 60 and not (cur and cur.state == "running"):
+                        if remaining >= 60 and not busy:
                             start_run({"url": cfg.get("url"), "visitors": want,
                                        "duration": remaining, "concurrency": cfg.get("concurrency"),
-                                       "trigger": "plan"})
+                                       "trigger": "plan", "kbps": cfg.get("kbps"),
+                                       "mix_devices": cfg.get("mix_devices", True), "clicks": cfg.get("clicks", True)})
                             cfg["plan_last"] = key
                             cfg["last_run"] = int(now)
                             save_json(SCHED, cfg)
@@ -577,7 +915,6 @@ def sched_loop():
 
 
 def keepalive_loop():
-    """وهو شغال اختبار طويل، الخدمة على Render بتنام لو مفيش طلبات - فنصحّيها بنفسها."""
     base = (os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
     if not base:
         return
@@ -591,278 +928,51 @@ def keepalive_loop():
             pass
 
 
+CURRENT = {"run": None}
+RUNS = {}
+
+
+def validate_url(url):
+    """تحذير قبل البدء لو اللينك غلط أو الموقع مش شغال."""
+    u = (url or "").strip()
+    if not u:
+        return False, "اكتب لينك الموقع"
+    if not u.startswith(("http://", "https://")):
+        u = "https://" + u.lstrip("/")
+    sp = urlsplit(u)
+    if not sp.netloc or "." not in sp.netloc:
+        return False, "اللينك مش صحيح - لازم يبقى زي https://example.com"
+    try:
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        status, ms, size, ctype, body, err = hget(opener, u, DEVICES[0][0], timeout=15)
+    except Exception as e:
+        return False, "مش قادر أوصل للموقع: " + str(e)[:80]
+    if err:
+        return False, "الموقع مش بيرد: " + err[:90]
+    if status >= 400:
+        return False, "الموقع رد بكود %s - اتأكد من اللينك" % status
+    return True, "الموقع شغال (رد في %.0f م.ث)" % ms
+
+
 def start_run(cfg):
     url = (cfg.get("url") or "").strip()
     if not url.startswith(("http://", "https://")):
         url = "https://" + url.lstrip("/")
     if urlsplit(url).netloc == "":
         return {"error": "اللينك مش صحيح"}
+    if cfg.get("check", True):
+        ok, msg = validate_url(url)
+        if not ok:
+            return {"error": msg}
+    opts = {"mix_devices": cfg.get("mix_devices", True), "kbps": cfg.get("kbps") or 0,
+            "clicks": cfg.get("clicks", True), "targets": cfg.get("targets") or [],
+            "assets": cfg.get("assets") or []}
     r = Run(url, cfg.get("visitors") or 100, cfg.get("duration") or 60, cfg.get("concurrency") or 0,
-            cfg.get("trigger") or "manual")
+            trigger=cfg.get("trigger") or "manual", opts=opts)
     RUNS[r.id] = r
     CURRENT["run"] = r
     threading.Thread(target=r.go, daemon=True).start()
-    return {"id": r.id}
-
-
-# ======================= الواجهة =======================
-INDEX = r"""<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>أداة اختبار الزوار</title>
-<style>
-*{box-sizing:border-box}
-body{margin:0;background:#eef2f4;color:#12232b;font-family:"Segoe UI","Tahoma",system-ui,sans-serif}
-.wrap{max-width:900px;margin:0 auto;padding:22px 16px 60px}
-h1{font-size:26px;margin:6px 0 4px}
-.sub{color:#5b7078;font-size:14px;margin-bottom:18px}
-.card{background:#fff;border-radius:16px;padding:18px;margin-bottom:16px;box-shadow:0 2px 10px rgba(16,42,52,.07)}
-label{display:block;font-size:13px;font-weight:600;color:#3c545d;margin-bottom:6px}
-input,select{width:100%;padding:11px 12px;border:1px solid #cfdbe0;border-radius:10px;font-size:15px;font-family:inherit;background:#fbfdfd}
-input[type=checkbox]{width:auto;margin:0}
-input:focus{outline:none;border-color:#0f766e;box-shadow:0 0 0 3px rgba(15,118,110,.13)}
-.grid{display:grid;grid-template-columns:2fr 1fr 1fr 1fr;gap:12px}
-@media(max-width:700px){.grid{grid-template-columns:1fr 1fr}}
-button{border:0;border-radius:11px;padding:13px 22px;font-size:16px;font-weight:700;font-family:inherit;cursor:pointer}
-.go{background:#0f766e;color:#fff;width:100%;margin-top:14px}
-.go:disabled{background:#9db4b8;cursor:default}
-.stop{background:#fee2e2;color:#b91c1c;margin-top:10px;width:100%}
-.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:4px}
-@media(max-width:700px){.stats{grid-template-columns:1fr 1fr}}
-.stat{background:#f6fafb;border-radius:12px;padding:12px}
-.stat b{display:block;font-size:22px;margin-top:3px;font-variant-numeric:tabular-nums}
-.stat span{font-size:12px;color:#5b7078}
-.bar{height:9px;background:#e3ecef;border-radius:6px;overflow:hidden;margin:12px 0 4px}
-.bar>i{display:block;height:100%;background:#0f766e;width:0;transition:width .3s}
-.chart{display:flex;align-items:flex-end;gap:2px;height:60px;margin-top:14px}
-.chart div{flex:1;background:#9fd0c9;border-radius:2px;min-height:1px}
-table{width:100%;border-collapse:collapse;font-size:14px}
-td,th{padding:7px 6px;border-bottom:1px solid #eef3f5;text-align:right}
-th{font-size:12px;color:#5b7078;font-weight:600}
-.err{color:#b91c1c;font-size:13px;margin:4px 0;word-break:break-all}
-.hint{font-size:12.5px;color:#6b8189;line-height:1.7;margin-top:10px}
-.plgrid{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;margin-top:12px}
-@media(max-width:700px){.plgrid{grid-template-columns:repeat(4,1fr)}}
-.plgrid>div{background:#f6fafb;border-radius:10px;padding:6px}
-.plgrid label{font-size:11px;margin:0 0 3px;color:#5b7078;font-weight:600}
-.plgrid input{padding:6px 8px;font-size:13px}
-.ok{color:#0f766e}
-h2{font-size:17px;margin:0 0 10px}
-a{color:#0f766e}
-</style></head><body><div class="wrap">
-<h1>أداة اختبار الزوار</h1>
-<div class="sub">زوار محاكاة بيدخلوا الموقع، يحمّلوا الصفحة وملفاتها، يستنّوا شوية، يروحوا لصفحة تانية، وبعدين يمشوا.</div>
-
-<div class="card" id="form">
-<label for="url">لينك الموقع</label>
-<input id="url" placeholder="https://example.com" dir="ltr">
-<div class="grid" style="margin-top:14px">
-<div><label for="visitors">عدد الزوار</label><input id="visitors" type="number" value="100" min="1" max="20000"></div>
-<div><label for="duration">المدة (ثانية)</label><input id="duration" type="number" value="60" min="5" max="3600"></div>
-<div><label for="conc">في نفس اللحظة</label><input id="conc" type="number" value="100" min="1" max="500"></div>
-<div><label>الزوار في الثانية</label><input id="rps" value="~1.7" disabled></div>
-</div>
-<button class="go" id="go">ابدأ الاختبار</button>
-<div class="hint">الزوار بيتوزعوا على المدة: 300 زائر على 60 ثانية = 5 زوار بيدخلوا كل ثانية. كل زائر بيفتح من 2 لـ5 صفحات ويستنى من 2 لـ7 ثواني بينهم. الملفات اللي بتتحمّل هي ملفات الموقع نفسه بس.</div>
-</div>
-
-<div class="card" id="live" hidden>
-<h2 id="lstate">جاري الاختبار…</h2>
-<div class="bar"><i id="pbar"></i></div>
-<div class="sub" id="ptxt" style="margin:0"></div>
-<div class="stats" style="margin-top:14px">
-<div class="stat"><span>زوار دخلوا</span><b id="s_vstart">0</b></div>
-<div class="stat"><span>زوار لسه جوه</span><b id="s_vact">0</b></div>
-<div class="stat"><span>طلبات</span><b id="s_req">0</b></div>
-<div class="stat"><span>أخطاء</span><b id="s_err">0</b></div>
-<div class="stat"><span>أبطأ رد</span><b id="s_slow">0</b></div>
-<div class="stat"><span>متوسط الرد</span><b id="s_avg">0</b></div>
-<div class="stat"><span>طلبات/ثانية</span><b id="s_rps">0</b></div>
-<div class="stat"><span>الوقت</span><b id="s_time">0</b></div>
-</div>
-<div class="chart" id="chart"></div>
-<div style="margin-top:16px"><h2>أكتر الصفحات</h2><table id="tpages"></table></div>
-<div id="errs" style="margin-top:12px"></div>
-<button class="stop" id="stop" hidden>وقف الاختبار</button>
-</div>
-
-<div class="card" id="done" hidden>
-<h2 class="ok">خلص الاختبار</h2>
-<div id="summary" style="font-size:15px;line-height:1.9"></div>
-<p><a id="reportlink" href="#">افتح صفحة النتيجة كاملة</a></p>
-</div>
-
-<div class="card">
-<h2>تشغيل مجدول</h2>
-<label style="display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600;color:#3c545d">
-<input type="checkbox" id="sc_on"> شغّل الاختبار لوحده كل فترة</label>
-<div class="grid" style="margin-top:12px;grid-template-columns:1fr 1fr 2fr">
-<div><label>كل كام يوم</label><select id="sc_days"><option value="1">كل يوم</option><option value="2">كل يومين</option><option value="3">كل 3 أيام</option><option value="7">كل أسبوع</option></select></div>
-<div><label>الساعة</label><input id="sc_time" type="time" value="21:00"></div>
-<div><label>اللينك</label><input id="sc_url" dir="ltr" placeholder="نفس اللينك اللي فوق لو سبتها فاضية"></div>
-</div>
-<button class="go" id="sc_save">احفظ الجدول</button>
-<div class="hint" id="sc_info"></div>
-<div class="hint">بياخد نفس عدد الزوار والمدة اللي فوق. الجدول بيمشي بالساعة اللي عندك دلوقتي.</div>
-</div>
-
-<div class="card">
-<h2>جدول بالساعات</h2>
-<label style="display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600;color:#3c545d">
-<input type="checkbox" id="pl_on"> شغّل الخطة بالساعات</label>
-<div class="plgrid" id="pl_grid"></div>
-<button class="go" id="pl_save">احفظ الخطة</button>
-<div class="hint" id="pl_info"></div>
-<div class="hint">اكتب عدد الزوار اللي عايزه في كل ساعة، والفاضي معناه مفيش زوار. الأداة بتوزع العدد على الساعة كلها: 800 زائر على ساعة = زائر كل 4.5 ثانية تقريباً. الخطة بتشتغل وقت ما الشل مفتوح بس؛ الساعة اللي الشل كان مقفول فيها بتتخطى.</div>
-</div>
-
-<div class="card">
-<h2>السجل</h2>
-<table id="hist"></table>
-<div class="hint">كل اختبار بيخلص بيتحفظ في ملف history.json جنب الأداة، ويفضل موجود حتى لو قفلت الشل وفتحته تاني.</div>
-</div>
-</div>
-<script>
-const $=s=>document.querySelector(s);
-let runId=null,timer=null;
-function fmt(n){return (n||0).toLocaleString('en-US');}
-function ms(v){return v>=1000?(v/1000).toFixed(2)+' ث':Math.round(v)+' م.ث';}
-$('#visitors').oninput=$('#duration').oninput=()=>{
-  const v=+$('#visitors').value||0,d=+$('#duration').value||1;
-  $('#rps').value='~'+(v/d).toFixed(1);
-};
-async function start(){
-  const url=$('#url').value.trim();
-  if(!url){alert('اكتب لينك الموقع الأول');return;}
-  $('#go').disabled=true;
-  const r=await fetch('/api/start',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({url,visitors:+$('#visitors').value,duration:+$('#duration').value,concurrency:+$('#conc').value})});
-  const j=await r.json();
-  if(j.error){alert(j.error);$('#go').disabled=false;return;}
-  runId=j.id;$('#live').hidden=false;$('#done').hidden=true;$('#stop').hidden=false;
-  timer=setInterval(poll,700);poll();
-}
-async function poll(){
-  const s=await (await fetch('/api/status?id='+runId)).json();
-  paint(s);
-  if(s.state!=='running'){clearInterval(timer);timer=null;$('#go').disabled=false;$('#stop').hidden=true;
-    $('#lstate').textContent=s.state==='done'?'خلص الاختبار':'وقف الاختبار';
-    $('#done').hidden=false;$('#reportlink').href='/report/'+s.id;
-    $('#summary').innerHTML='دخل <b>'+fmt(s.visitors_done)+'</b> زائر على <b>'+fmt(s.requests)+'</b> طلب في <b>'+s.elapsed+'</b> ثانية. أبطأ رد <b>'+ms(s.slowest_ms)+'</b>، ومتوسط الرد <b>'+ms(s.avg_ms)+'</b>. أخطاء: <b>'+fmt(s.errors)+'</b>.'+(s.stop_reason?'<br><span style="color:#b45309">'+s.stop_reason+'</span>':'');
-    $('#summary').innerHTML+='<br>الزوار دخلوا موزعين على <b>'+s.elapsed+'</b> ثانية: '+s.arrival_rate+' زائر كل ثانية في المتوسط، وأقصى عدد كانوا في نفس اللحظة <b>'+fmt(s.visitors_peak)+'</b> زائر.';
-    loadHist();
-  }
-}
-function paint(s){
-  const p=s.visitors?Math.min(100,100*s.visitors_done/s.visitors):0;
-  $('#pbar').style.width=p+'%';
-  $('#ptxt').textContent=fmt(s.visitors_done)+' من '+fmt(s.visitors)+' زائر ('+Math.round(p)+'%) • أقصى عدد في نفس اللحظة '+fmt(s.visitors_peak)+' • '+s.elapsed+' ثانية';
-  $('#s_vstart').textContent=fmt(s.visitors_started);
-  $('#s_vact').textContent=fmt(s.visitors_active);
-  $('#s_req').textContent=fmt(s.requests);
-  $('#s_err').textContent=fmt(s.errors);
-  $('#s_slow').textContent=ms(s.slowest_ms);
-  $('#s_avg').textContent=ms(s.avg_ms);
-  $('#s_rps').textContent=s.rps;
-  $('#s_time').textContent=s.elapsed+' ث';
-  const mx=Math.max.apply(null,s.series.concat([1]));
-  $('#chart').innerHTML=s.series.map(v=>'<div style="height:'+Math.max(1,Math.round(60*v/mx))+'px"></div>').join('');
-  $('#tpages').innerHTML='<tr><th>الصفحة</th><th>عدد الزيارات</th></tr>'+(s.top_pages.length?s.top_pages.map(r=>'<tr><td dir="ltr" style="text-align:left">'+r[0]+'</td><td>'+fmt(r[1])+'</td></tr>').join(''):'<tr><td colspan="2">لسه</td></tr>');
-  $('#errs').innerHTML=s.err_samples.length?('<h2>أخطاء</h2>'+s.err_samples.slice(0,6).map(e=>'<div class="err">'+e.error+' — <span dir="ltr">'+e.url+'</span></div>').join('')):'';
-}
-$('#go').onclick=start;
-$('#stop').onclick=async()=>{await fetch('/api/stop?id='+runId,{method:'POST'});};
-function dt(ts){return new Date(ts*1000).toLocaleString('ar-EG',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});}
-function buildGrid(){
-  let h='';
-  for(let i=0;i<24;i++){
-    h+='<div><label>'+String(i).padStart(2,'0')+':00</label><input type="number" min="0" max="20000" id="pl_'+i+'" placeholder="0"></div>';
-  }
-  $('#pl_grid').innerHTML=h;
-}
-async function loadPlan(){
-  const s=await (await fetch('/api/schedule')).json();
-  $('#pl_on').checked=!!s.plan_enabled;
-  if(!$('#pl_grid').children.length)buildGrid();
-  for(let i=0;i<24;i++){const el=$('#pl_'+i);if(el)el.value='';}
-  (s.plan||[]).forEach(e=>{const el=$('#pl_'+e.h);if(el)el.value=e.v;});
-  let total=0;(s.plan||[]).forEach(e=>total+=+e.v||0);
-  const hh=new Date().getHours();
-  const today=(s.plan||[]).find(e=>+e.h===hh);
-  $('#pl_info').textContent=s.plan_enabled?('الخطة شغالة • مجموع الزوار في اليوم: '+fmt(total)+(today?(' • ساعة '+String(hh).padStart(2,'0')+':00 فيها '+fmt(today.v)+' زائر'):(' • ساعة '+String(hh).padStart(2,'0')+':00 مفيش زوار فيها'))):'الخطة مقفولة - فعّلها واحفظ.';
-}
-async function savePlan(){
-  const plan=[];
-  for(let i=0;i<24;i++){const v=+($('#pl_'+i).value||0);if(v>0)plan.push({h:i,v:v});}
-  const body={plan_enabled:$('#pl_on').checked,plan:plan,
-    url:($('#url').value.trim()||$('#sc_url').value.trim()),visitors:+$('#visitors').value,
-    duration:+$('#duration').value,concurrency:+$('#conc').value,
-    tz_offset_min:-new Date().getTimezoneOffset()};
-  if(body.plan_enabled&&!body.url){alert('اكتب لينك الموقع فوق الأول');return;}
-  if(body.plan_enabled&&!plan.length){alert('اكتب عدد زوار في ساعة واحدة على الأقل');return;}
-  const j=await (await fetch('/api/schedule',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
-  await loadPlan();
-  alert(j.ok?'اتحفظت الخطة.':'حصلت مشكلة');
-}
-$('#pl_save').onclick=savePlan;
-async function loadHist(){
-  const j=await (await fetch('/api/history')).json();
-  const rows=(j.items||[]).slice().reverse();
-  let h='<tr><th>التاريخ</th><th>الزوار</th><th>الطلبات</th><th>أبطأ رد</th><th>متوسط</th><th>أخطاء</th><th>فرق أبطأ رد</th></tr>';
-  rows.slice(0,15).forEach((r,i)=>{
-    const prev=rows[i+1];let d='—';
-    if(prev){const dd=Math.round(r.slowest_ms-prev.slowest_ms);
-      d='<span style="color:'+(dd>80?'#b91c1c':(dd<-80?'#0f766e':'#5b7078'))+'">'+(dd>0?'+':'')+dd+' م.ث</span>';}
-    h+='<tr><td>'+dt(r.ts)+(r.trigger==='scheduled'?' <span style="color:#0f766e;font-size:11px">مجدول</span>':(r.trigger==='plan'?' <span style="color:#0f766e;font-size:11px">خطة</span>':''))+'</td><td>'+fmt(r.visitors_done)+'</td><td>'+fmt(r.requests)+'</td><td>'+ms(r.slowest_ms)+'</td><td>'+ms(r.avg_ms)+'</td><td>'+fmt(r.errors)+'</td><td>'+d+'</td></tr>';
-  });
-  if(!rows.length)h+='<tr><td colspan="7">لسه مفيش نتايج محفوظة</td></tr>';
-  $('#hist').innerHTML=h;
-}
-async function loadSched(){
-  const s=await (await fetch('/api/schedule')).json();
-  $('#sc_on').checked=!!s.enabled;$('#sc_days').value=String(s.days||1);
-  $('#sc_time').value=s.time||'21:00';$('#sc_url').value=s.url||'';
-  $('#sc_info').textContent=s.enabled?('شغال • المرة الجاية: '+(s.next_run?dt(s.next_run):'—')+(s.last_run?(' • آخر مرة: '+dt(s.last_run)):'')):'الجدول مقفول - فعّله واحفظ.';
-}
-async function saveSched(){
-  const body={enabled:$('#sc_on').checked,days:+$('#sc_days').value,time:$('#sc_time').value,
-    url:($('#sc_url').value.trim()||$('#url').value.trim()),
-    visitors:+$('#visitors').value,duration:+$('#duration').value,concurrency:+$('#conc').value,
-    tz_offset_min:-new Date().getTimezoneOffset()};
-  if(body.enabled&&!body.url){alert('اكتب اللينك');return;}
-  const j=await (await fetch('/api/schedule',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
-  await loadSched();
-  alert(j.ok?('اتحفظ. المرة الجاية: '+(j.next_run?dt(j.next_run):'—')):'حصلت مشكلة');
-}
-$('#sc_save').onclick=saveSched;
-loadHist();loadSched();loadPlan();
-(async()=>{try{const s=await (await fetch('/api/status')).json();
-  if(s.state==='running'){runId=s.id;$('#live').hidden=false;$('#stop').hidden=false;$('#go').disabled=true;
-    timer=setInterval(poll,700);paint(s);}}catch(e){}})();
-</script></body></html>"""
-
-REPORT_CSS = """
-*{box-sizing:border-box}
-body{margin:0;background:#eef2f4;color:#12232b;font-family:"Segoe UI","Tahoma",system-ui,sans-serif}
-.wrap{max-width:900px;margin:0 auto;padding:24px 16px 60px}
-h1{font-size:25px;margin:0 0 4px}
-.sub{color:#5b7078;font-size:13.5px;margin-bottom:16px;word-break:break-all}
-.card{background:#fff;border-radius:16px;padding:18px;margin-bottom:14px;box-shadow:0 2px 10px rgba(16,42,52,.07)}
-.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
-@media(max-width:700px){.stats{grid-template-columns:1fr 1fr}}
-.stat{background:#f6fafb;border-radius:12px;padding:12px}
-.stat b{display:block;font-size:22px;margin-top:3px;font-variant-numeric:tabular-nums}
-.stat span{font-size:12px;color:#5b7078}
-table{width:100%;border-collapse:collapse;font-size:14px}
-td,th{padding:7px 6px;border-bottom:1px solid #eef3f5;text-align:right}
-th{font-size:12px;color:#5b7078;font-weight:600}
-h2{font-size:16px;margin:18px 0 8px}
-.err{color:#b91c1c;font-size:13px;margin:3px 0;word-break:break-all}
-.verdict{background:#ecfdf5;border:1px solid #a7f3d0;border-radius:12px;padding:14px;font-size:15px;line-height:1.8}
-.bad{background:#fef2f2;border-color:#fecaca}
-"""
-
-
-def esc(s):
-    return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return {"id": r.id, "score_pending": True}
 
 
 def fmt(n):
@@ -877,75 +987,538 @@ def ms(v):
     return ("%.2f ث" % (v / 1000.0)) if v >= 1000 else ("%d م.ث" % round(v))
 
 
+def esc(s):
+    return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def pdf_report(s, prev=None):
+    """تقرير PDF عربي."""
+    try:
+        from reportlab.pdfgen import canvas
+        from reportlab.lib.pagesizes import A4
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.ttfonts import TTFont
+    except Exception:
+        return None
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+        def ar(t):
+            return get_display(arabic_reshaper.reshape(str(t)))
+    except Exception:
+        def ar(t):
+            return str(t)
+    font_path = os.path.join(BASE, "font.ttf")
+    if not os.path.exists(font_path):
+        font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    try:
+        pdfmetrics.registerFont(TTFont("ZahmaFont", font_path))
+        font = "ZahmaFont"
+    except Exception:
+        font = "Helvetica"
+    buf = io.BytesIO()
+    W, H = A4
+    c = canvas.Canvas(buf, pagesize=A4)
+    y = H - 60
+    c.setFont(font, 20)
+    c.drawRightString(W - 40, y, ar("زحمة - تقرير اختبار"))
+    y -= 26
+    c.setFont(font, 10)
+    c.drawRightString(W - 40, y, ar(s.get("url", "")))
+    y -= 16
+    c.drawRightString(W - 40, y, ar(time.strftime("%Y-%m-%d %H:%M", time.localtime(s.get("ts") or time.time()))))
+    y -= 30
+    rows = [
+        ("الدرجة", "%s / 100" % s.get("score", 0)),
+        ("الزوار", fmt(s.get("visitors_done", 0)) + " من " + fmt(s.get("visitors", 0))),
+        ("الطلبات", fmt(s.get("requests", 0))),
+        ("الأخطاء", fmt(s.get("errors", 0))),
+        ("متوسط الرد", ms(s.get("avg_ms", 0))),
+        ("أبطأ رد", ms(s.get("slowest_ms", 0))),
+        ("٩٥٪ من الردود", ms(s.get("p95", 0))),
+        ("زمن التحميل الكامل (متوسط)", ms(s.get("full_avg_ms", 0))),
+        ("طلبات في الثانية", str(s.get("rps", 0))),
+        ("حجم التحميل", "%.1f م.ب" % ((s.get("bytes") or 0) / 1048576.0)),
+        ("المدة", str(s.get("elapsed", 0)) + " ث"),
+    ]
+    for k, v in rows:
+        c.setFont(font, 12)
+        c.drawRightString(W - 40, y, ar(k))
+        c.setFont(font, 12)
+        c.drawString(40, y, str(v))
+        y -= 22
+    y -= 8
+    c.setFont(font, 13)
+    c.drawRightString(W - 40, y, ar("أبطأ ٥ صفحات"))
+    y -= 18
+    c.setFont(font, 10)
+    for p in (s.get("slowest_pages") or [])[:5]:
+        c.drawRightString(W - 40, y, ar(str(p.get("url", ""))[:70] + "  -  " + ms(p.get("ms", 0))))
+        y -= 16
+    y -= 10
+    hv = s.get("heaviest") or {}
+    if hv.get("url"):
+        c.setFont(font, 13)
+        c.drawRightString(W - 40, y, ar("أثقل ملف"))
+        y -= 18
+        c.setFont(font, 10)
+        c.drawRightString(W - 40, y, ar(str(hv.get("url"))[:70]))
+        y -= 16
+        c.drawRightString(W - 40, y, ar("%.2f م.ب في %s" % ((hv.get("bytes") or 0) / 1048576.0, ms(hv.get("ms", 0)))))
+        y -= 22
+    if prev:
+        c.setFont(font, 12)
+        d = (s.get("avg_ms") or 0) - (prev.get("avg_ms") or 0)
+        c.drawRightString(W - 40, y, ar("مقارنة باللي قبله: %s%s م.ث في المتوسط" % ("+" if d >= 0 else "", round(d, 1))))
+        y -= 18
+    c.setFont(font, 9)
+    c.drawRightString(W - 40, 40, ar("اتعمل بـزحمة"))
+    c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
+def history_csv():
+    h = load_json(HIST, [])
+    if not isinstance(h, list):
+        h = []
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["time", "url", "visitors", "visitors_done", "requests", "errors", "avg_ms",
+                "p95_ms", "slowest_ms", "full_avg_ms", "rps", "score", "trigger", "state"])
+    for r in h:
+        w.writerow([time.strftime("%Y-%m-%d %H:%M", time.localtime(r.get("ts") or 0)), r.get("url", ""),
+                    r.get("visitors", 0), r.get("visitors_done", 0), r.get("requests", 0),
+                    r.get("errors", 0), r.get("avg_ms", 0), r.get("p95", 0), r.get("slowest_ms", 0),
+                    r.get("full_avg_ms", 0), r.get("rps", 0), r.get("score", ""),
+                    r.get("trigger", ""), r.get("state", "")])
+    return "\ufeff" + out.getvalue()
+
+
+def compare_last():
+    """مقارنة آخر اختبار باللي قبله في رقم واحد."""
+    h = load_json(HIST, [])
+    if not isinstance(h, list) or len(h) < 2:
+        return {"ok": False}
+    a, b = h[-1], h[-2]
+    if a.get("url") != b.get("url"):
+        return {"ok": False}
+    d = (a.get("avg_ms") or 0) - (b.get("avg_ms") or 0)
+    base = b.get("avg_ms") or 1
+    pctv = round(100.0 * d / base, 1)
+    return {"ok": True, "delta_ms": round(d, 1), "pct": pctv,
+            "score_now": a.get("score"), "score_before": b.get("score"),
+            "ts": a.get("ts"), "url": a.get("url"),
+            "better": d < 0}
+
+
+def last7(url=""):
+    h = load_json(HIST, [])
+    if not isinstance(h, list):
+        return []
+    rows = [r for r in h if (not url or r.get("url") == url)]
+    return rows[-7:]
+
+
+INDEX = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>زحمة</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#eef2f4;color:#12232b;font-family:"Segoe UI",Tahoma,system-ui,sans-serif;padding-bottom:40px}
+header{background:linear-gradient(135deg,#0f1a20,#1d3a47);color:#eaf4f7;padding:14px 16px;display:flex;align-items:center;gap:10px}
+header b{font-size:20px}
+header .sub{font-size:12px;color:#9db4bd;margin-inline-start:auto}
+.wrap{max-width:900px;margin:0 auto;padding:14px}
+nav{display:flex;gap:6px;overflow:auto;padding:10px 14px 0;max-width:900px;margin:0 auto}
+nav button{flex:0 0 auto;border:0;background:#dfe8ec;color:#12232b;padding:9px 14px;border-radius:12px;font-size:13.5px;font-weight:600}
+nav button.on{background:#2C99D6;color:#04141c}
+.card{background:#fff;border-radius:16px;padding:16px;margin-bottom:12px;box-shadow:0 2px 10px rgba(16,42,52,.07)}
+h2{font-size:15px;margin:0 0 10px;color:#3d5661}
+label{font-size:12.5px;color:#5b7078;display:block;margin:8px 0 4px}
+input,select{width:100%;padding:11px;border-radius:11px;border:1px solid #cfdde3;font-size:14.5px;background:#fbfdfe;color:#12232b}
+.row{display:flex;gap:10px;flex-wrap:wrap}
+.row>div{flex:1 1 120px}
+button.go{width:100%;padding:14px;border:0;border-radius:13px;background:#2C99D6;color:#04141c;font-weight:800;font-size:16px;margin-top:12px}
+button.alt{width:100%;padding:12px;border:0;border-radius:13px;background:#e7eef1;color:#12232b;font-weight:700;font-size:14px;margin-top:8px}
+button.stop{background:#EB2F33;color:#fff}
+.chk{display:flex;align-items:center;gap:8px;font-size:13.5px;margin-top:10px;color:#12232b}
+.chk input{width:auto}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+@media(max-width:620px){.stats{grid-template-columns:1fr 1fr}}
+.stat{background:#f6fafb;border-radius:12px;padding:10px}
+.stat span{font-size:11.5px;color:#5b7078;display:block}
+.stat b{font-size:19px;font-variant-numeric:tabular-nums}
+.score{display:flex;align-items:center;gap:14px;margin-bottom:12px}
+.ring{width:78px;height:78px;border-radius:50%;display:grid;place-items:center;font-size:24px;font-weight:800;color:#0f1a20;background:conic-gradient(#0f766e var(--p),#e2ecef 0)}
+.ring i{width:62px;height:62px;background:#fff;border-radius:50%;display:grid;place-items:center;font-style:normal}
+.chart{display:flex;align-items:flex-end;gap:2px;height:60px;margin-top:8px}
+.chart div{flex:1;background:#2C99D6;border-radius:2px;min-height:1px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+td,th{padding:7px 5px;border-bottom:1px solid #eef3f5;text-align:right}
+th{font-size:11.5px;color:#5b7078}
+.err{color:#b91c1c;font-size:12.5px;word-break:break-all}
+.pill{display:inline-block;background:#e7f6f3;color:#0f766e;border-radius:8px;padding:2px 8px;font-size:11.5px}
+.pill.bad{background:#fdecec;color:#b91c1c}
+.muted{color:#5b7078;font-size:12.5px}
+.el{display:flex;gap:8px;align-items:flex-start;padding:8px 0;border-bottom:1px solid #eef3f5;font-size:13px}
+.el input{margin-top:3px}
+.el .u{color:#5b7078;font-size:11.5px;word-break:break-all;direction:ltr;text-align:left}
+.hide{display:none}
+a.lnk{color:#0f766e;font-size:13px;margin-inline-end:12px;text-decoration:none;font-weight:600}
+</style></head><body>
+<header><b>زحمة</b><span class="sub" id="hdr">اختبار تحمّل + قياس</span></header>
+<nav>
+<button class="on" data-t="test">اختبار</button>
+<button data-t="measure">قياس لينك</button>
+<button data-t="scan">العناصر</button>
+<button data-t="hist">السجل</button>
+<button data-t="sched">الجدول</button>
+</nav>
+<div class="wrap">
+
+<section id="tab-test">
+  <div class="card">
+    <h2>اختبار جديد</h2>
+    <label>لينك الموقع</label>
+    <input id="url" placeholder="https://example.com" dir="ltr">
+    <div class="row">
+      <div><label>الزوار</label><input id="visitors" type="number" value="100" min="1"></div>
+      <div><label>المدة (ثانية)</label><input id="duration" type="number" value="60" min="5"></div>
+    </div>
+    <label class="chk"><input type="checkbox" id="mix" checked> أجهزة مختلفة (موبايل/كمبيوتر/تابلت)</label>
+    <label class="chk"><input type="checkbox" id="clicks" checked> الزائر يضغط لينكات وأزرار (بدون أي إجراء بيغيّر حاجة)</label>
+    <label class="chk"><input type="checkbox" id="slow3g"> محاكاة شبكة ضعيفة (3G)</label>
+    <button class="go" id="go">ابدأ الاختبار</button>
+    <button class="alt" id="quick">فحص سريع: ٥٠ زائر / ٣٠ ثانية</button>
+    <button class="alt stop hide" id="stop">وقّف الاختبار</button>
+    <div class="muted" id="warn" style="margin-top:8px"></div>
+  </div>
+  <div class="card hide" id="live">
+    <div class="score">
+      <div class="ring" id="ring" style="--p:0%"><i id="scorev">—</i></div>
+      <div>
+        <div style="font-weight:700" id="lstate">بيبدأ…</div>
+        <div class="muted" id="lsub"></div>
+      </div>
+    </div>
+    <div class="stats">
+      <div class="stat"><span>الزوار</span><b id="s_v">0</b></div>
+      <div class="stat"><span>الطلبات</span><b id="s_r">0</b></div>
+      <div class="stat"><span>أخطاء</span><b id="s_e">0</b></div>
+      <div class="stat"><span>طلبات/ث</span><b id="s_rps">0</b></div>
+      <div class="stat"><span>متوسط الرد</span><b id="s_avg">—</b></div>
+      <div class="stat"><span>أبطأ رد</span><b id="s_slow">—</b></div>
+      <div class="stat"><span>٩٥٪ من الردود</span><b id="s_p95">—</b></div>
+      <div class="stat"><span>التحميل الكامل</span><b id="s_full">—</b></div>
+    </div>
+    <div class="chart" id="chart"></div>
+    <div id="compare"></div>
+    <div id="done" class="hide" style="margin-top:10px">
+      <a class="lnk" id="reportlink" href="#">التقرير الكامل</a>
+      <a class="lnk" id="pdflink" href="#">تقرير PDF</a>
+      <a class="lnk" href="/api/history.csv">تصدير CSV</a>
+    </div>
+    <div id="slowpages"></div>
+    <div id="heavy"></div>
+    <div id="top"></div>
+    <div id="errs"></div>
+  </div>
+</section>
+
+<section id="tab-measure" class="hide">
+  <div class="card">
+    <h2>قياس أي لينك</h2>
+    <label>اللينك (صفحة، ملف، فيديو مباشر)</label>
+    <input id="murl" placeholder="https://example.com/page" dir="ltr">
+    <button class="go" id="mgo">قيس</button>
+    <div class="muted" style="margin-top:8px">فيديو تيك توك أو فيسبوك جوه مشغّل مش ملف مباشر، فمش بنقيس زمن تشغيله — بنقيس الصفحة والملفات المباشرة بس.</div>
+  </div>
+  <div class="card hide" id="mout"></div>
+</section>
+
+<section id="tab-scan" class="hide">
+  <div class="card">
+    <h2>عناصر الموقع</h2>
+    <label>لينك الموقع</label>
+    <input id="surl" placeholder="https://example.com" dir="ltr">
+    <button class="go" id="sgo">لف الموقع وهات العناصر</button>
+    <div class="muted" style="margin-top:8px">علّم على اللي عايز تختبره بس. الأزرار اللي بتعمل شغل بجافاسكريبت أو بتغيّر حاجة (إرسال/حجز/تسجيل/حذف) مش هتتضغط.</div>
+  </div>
+  <div class="card hide" id="sout"></div>
+</section>
+
+<section id="tab-hist" class="hide">
+  <div class="card">
+    <h2>آخر ٧ اختبارات</h2>
+    <div class="chart" id="hchart"></div>
+    <div id="hcmp" style="margin-top:10px"></div>
+    <div style="margin-top:10px"><a class="lnk" href="/api/history.csv">تصدير CSV</a></div>
+  </div>
+  <div class="card"><div id="hist"></div></div>
+</section>
+
+<section id="tab-sched" class="hide">
+  <div class="card">
+    <h2>الجدول الأسبوعي</h2>
+    <label>لينك الموقع</label>
+    <input id="c_url" placeholder="https://example.com" dir="ltr">
+    <div id="wk"></div>
+    <button class="go" id="csave">احفظ الجدول</button>
+    <div class="muted" id="cinfo" style="margin-top:8px"></div>
+  </div>
+  <div class="card">
+    <h2>مواقع محفوظة</h2>
+    <div class="row"><div><input id="site_name" placeholder="اسم الموقع"></div>
+    <div style="flex:0 0 auto"><button class="alt" id="savesite" style="margin-top:0">احفظ الموقع الحالي</button></div></div>
+    <div id="sites" style="margin-top:10px"></div>
+  </div>
+</section>
+
+</div>
+<script>
+const $=s=>document.querySelector(s);
+const api=(p,o)=>fetch(p,o).then(r=>r.json());
+const fmt=n=>Number(n||0).toLocaleString('en-US');
+const ms=v=>{v=Number(v||0);return v>=1000?(v/1000).toFixed(2)+' ث':Math.round(v)+' م.ث';};
+let runId=null,timer=null;
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('nav button').forEach(x=>x.classList.remove('on'));
+  b.classList.add('on');
+  ['test','measure','scan','hist','sched'].forEach(t=>$('#tab-'+t).classList.toggle('hide',t!==b.dataset.t));
+  if(b.dataset.t==='hist')loadHist();
+  if(b.dataset.t==='sched')loadSched();
+});
+function body(){
+  return {url:$('#url').value.trim(),visitors:+$('#visitors').value||100,duration:+$('#duration').value||60,
+    concurrency:0,mix_devices:$('#mix').checked,clicks:$('#clicks').checked,kbps:$('#slow3g').checked?400:0};
+}
+async function start(cfg){
+  $('#warn').textContent='';
+  const j=await api('/api/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
+  if(j.error){$('#warn').textContent=j.error;$('#warn').className='err';return;}
+  runId=j.id;$('#live').classList.remove('hide');$('#done').classList.add('hide');
+  $('#stop').classList.remove('hide');$('#go').disabled=true;
+  timer=setInterval(poll,800);poll();
+}
+$('#go').onclick=()=>{const b=body();if(!b.url){$('#warn').textContent='اكتب لينك الموقع';$('#warn').className='err';return;}start(b);};
+$('#quick').onclick=async()=>{
+  const u=$('#url').value.trim();
+  if(!u){$('#warn').textContent='اكتب لينك الموقع الأول';$('#warn').className='err';return;}
+  $('#visitors').value=50;$('#duration').value=30;
+  start({url:u,visitors:50,duration:30,concurrency:0,mix_devices:$('#mix').checked,clicks:$('#clicks').checked,kbps:0});
+};
+$('#stop').onclick=async()=>{await api('/api/stop',{method:'POST'});};
+async function poll(){
+  const s=await api('/api/status?id='+runId);
+  paint(s);
+  if(s.state!=='running'){
+    clearInterval(timer);timer=null;$('#go').disabled=false;$('#stop').classList.add('hide');
+    $('#lstate').textContent=s.state==='done'?'خلص الاختبار':'وقف الاختبار';
+    $('#done').classList.remove('hide');
+    $('#reportlink').href='/report/'+s.id;$('#pdflink').href='/report/'+s.id+'.pdf';
+    loadHist();
+  }
+}
+function paint(s){
+  const p=Math.min(100,Math.round(s.score||0));
+  $('#ring').style.setProperty('--p',p+'%');$('#scorev').textContent=p||'—';
+  $('#s_v').textContent=fmt(s.visitors_done)+' / '+fmt(s.visitors);
+  $('#s_r').textContent=fmt(s.requests);$('#s_e').textContent=fmt(s.errors);
+  $('#s_rps').textContent=s.rps||0;$('#s_avg').textContent=ms(s.avg_ms);
+  $('#s_slow').textContent=ms(s.slowest_ms);$('#s_p95').textContent=ms(s.p95);
+  $('#s_full').textContent=ms(s.full_avg_ms);
+  $('#lsub').textContent=(s.elapsed||0)+' ث • أقصى زوار في نفس اللحظة '+fmt(s.visitors_peak)+(s.stop_reason?(' • '+s.stop_reason):'');
+  const mx=Math.max.apply(null,(s.series||[1]).concat([1]));
+  $('#chart').innerHTML=(s.series||[]).map(v=>'<div style="height:'+Math.max(1,Math.round(58*v/mx))+'px"></div>').join('');
+  const sp=(s.slowest_pages||[]);
+  $('#slowpages').innerHTML=sp.length?('<h2 style="margin-top:14px">أبطأ ٥ صفحات</h2><table>'+sp.map(r=>'<tr><td dir="ltr" style="text-align:left">'+r.url+'</td><td>'+ms(r.ms)+'</td></tr>').join('')+'</table>'):'';
+  const hv=s.heaviest||{};
+  $('#heavy').innerHTML=hv.url?('<h2 style="margin-top:14px">أثقل ملف</h2><div class="muted" dir="ltr" style="text-align:left">'+hv.url+'</div><div>'+((hv.bytes||0)/1048576).toFixed(2)+' م.ب • '+ms(hv.ms)+'</div>'):'';
+  const tp=(s.top_pages||[]);
+  $('#top').innerHTML=tp.length?('<h2 style="margin-top:14px">أكتر الصفحات</h2><table>'+tp.map(r=>'<tr><td dir="ltr" style="text-align:left">'+r[0]+'</td><td>'+fmt(r[1])+'</td></tr>').join('')+'</table>'):'';
+  $('#errs').innerHTML=(s.err_samples||[]).length?('<h2 style="margin-top:14px">أخطاء</h2>'+s.err_samples.slice(0,5).map(e=>'<div class="err">'+e.error+' — <span dir="ltr">'+e.url+'</span></div>').join('')):'';
+}
+$('#mgo').onclick=async()=>{
+  const u=$('#murl').value.trim();if(!u)return;
+  $('#mout').classList.remove('hide');$('#mout').innerHTML='<div class="muted">بيقيس…</div>';
+  const r=await api('/api/measure?url='+encodeURIComponent(u));
+  if(r.error){$('#mout').innerHTML='<div class="err">'+r.error+'</div>';return;}
+  let h='<h2>'+r.kind+'</h2><div class="stats">';
+  h+='<div class="stat"><span>زمن الفتح</span><b>'+ms(r.open_ms)+'</b></div>';
+  h+='<div class="stat"><span>الحجم</span><b>'+((r.bytes||0)/1024).toFixed(0)+' ك.ب</b></div>';
+  if(r.play_ms)h+='<div class="stat"><span>بداية التشغيل</span><b>'+ms(r.play_ms)+'</b></div>';
+  if(r.full_ms)h+='<div class="stat"><span>التحميل الكامل</span><b>'+ms(r.full_ms)+'</b></div>';
+  h+='</div>';
+  if(r.assets)h+='<div class="muted" style="margin-top:8px">'+r.assets+' ملف فرعي • الحجم الكلي '+((r.total_bytes||0)/1048576).toFixed(2)+' م.ب</div>';
+  if(r.slowest_asset&&r.slowest_asset.url)h+='<div class="muted" dir="ltr" style="text-align:left;margin-top:6px">أبطأ ملف: '+r.slowest_asset.url+' ('+ms(r.slowest_asset.ms)+')</div>';
+  if(r.note)h+='<div class="muted" style="margin-top:8px">'+r.note+'</div>';
+  $('#mout').innerHTML=h;
+};
+$('#sgo').onclick=async()=>{
+  const u=$('#surl').value.trim();if(!u)return;
+  $('#sout').classList.remove('hide');$('#sout').innerHTML='<div class="muted">بيلف الموقع…</div>';
+  const r=await api('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:u})});
+  if(r.error){$('#sout').innerHTML='<div class="err">'+r.error+'</div>';return;}
+  let h='<h2>الصفحات ('+r.pages.length+')</h2>';
+  h+=r.pages.map(p=>'<div class="el"><div><b dir="ltr" style="display:block;text-align:left">'+p.url+'</b><div class="muted">كود '+p.status+' • '+ms(p.ms)+' • '+(p.bytes/1024).toFixed(0)+' ك.ب</div></div></div>').join('');
+  h+='<h2 style="margin-top:14px">العناصر ('+r.elements.length+')</h2>';
+  h+=r.elements.map((e,i)=>'<label class="el"><input type="checkbox" '+(e.safe?'':'disabled')+' data-u="'+(e.url||'')+'"><div><b>'+e.kind+(e.label?(' — '+e.label):'')+'</b><div class="u">'+(e.url||'')+'</div>'+(e.note?('<div class="muted">'+e.note+'</div>'):'')+'</div></label>').join('');
+  h+='<button class="go" id="testsel">اختبر المختار بس</button>';
+  $('#sout').innerHTML=h;
+  $('#testsel').onclick=()=>{
+    const sel=[...document.querySelectorAll('#sout input[type=checkbox]:checked')].map(x=>x.dataset.u).filter(Boolean);
+    if(!sel.length){alert('علّم على عنصر واحد على الأقل');return;}
+    document.querySelector('nav button[data-t="test"]').click();
+    $('#url').value=u;
+    start({url:u,visitors:Math.max(10,+$('#visitors').value||50),duration:+$('#duration').value||60,concurrency:0,
+      mix_devices:$('#mix').checked,clicks:$('#clicks').checked,kbps:0,targets:sel});
+  };
+};
+async function loadHist(){
+  const j=await api('/api/history');
+  const rows=(j.items||[]).slice().reverse();
+  let h='<tr><th>التاريخ</th><th>الدرجة</th><th>الزوار</th><th>الطلبات</th><th>متوسط</th><th>أبطأ</th><th>أخطاء</th><th></th></tr>';
+  rows.slice(0,20).forEach(r=>{
+    h+='<tr><td>'+new Date((r.ts||0)*1000).toLocaleString('ar-EG',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})+'</td>'+
+       '<td>'+((r.score===undefined)?'—':r.score)+'</td><td>'+fmt(r.visitors_done)+'</td><td>'+fmt(r.requests)+'</td>'+
+       '<td>'+ms(r.avg_ms)+'</td><td>'+ms(r.slowest_ms)+'</td><td>'+fmt(r.errors)+'</td>'+
+       '<td><a class="lnk" href="/report/'+r.id+'">تقرير</a><a class="lnk" href="/report/'+r.id+'.pdf">PDF</a></td></tr>';
+  });
+  if(!rows.length)h+='<tr><td colspan="8">لسه مفيش نتايج</td></tr>';
+  $('#hist').innerHTML='<table>'+h+'</table>';
+  const l7=(j.items||[]).slice(-7);
+  const mx=Math.max.apply(null,l7.map(r=>r.avg_ms||1).concat([1]));
+  $('#hchart').innerHTML=l7.map(r=>'<div style="height:'+Math.max(2,Math.round(58*(r.avg_ms||0)/mx))+'px"></div>').join('');
+  const c=await api('/api/summary');
+  if(c.ok){
+    const s=c.pct>0?'أبطأ':'أسرع';
+    $('#hcmp').innerHTML='<div class="pill'+(c.pct>0?' bad':'')+'">'+s+' بنسبة '+Math.abs(c.pct)+'% ('+(c.delta_ms>0?'+':'')+c.delta_ms+' م.ث) عن اللي قبله</div>';
+  }else $('#hcmp').innerHTML='';
+}
+const DAYS=['الأحد','الاتنين','الثلاثاء','الأربعاء','الخميس','الجمعة','السبت'];
+function wkGrid(list){
+  let h='';
+  for(let i=0;i<7;i++){
+    const w=(list||[]).find(x=>+x.d===i)||{d:i,on:false,time:'21:00',visitors:100};
+    h+='<div class="row" style="align-items:center;margin-top:8px"><div style="flex:0 0 90px"><label class="chk"><input type="checkbox" id="wd_'+i+'" '+(w.on?'checked':'')+'> '+DAYS[i]+'</label></div>'+
+       '<div><input type="time" id="wt_'+i+'" value="'+(w.time||'21:00')+'"></div>'+
+       '<div><input type="number" id="wv_'+i+'" value="'+(w.visitors||100)+'" min="1"></div></div>';
+  }
+  $('#wk').innerHTML=h;
+}
+async function loadSched(){
+  const s=await api('/api/schedule');
+  $('#c_url').value=s.url||'';
+  wkGrid(s.weekly||[]);
+  $('#cinfo').textContent=s.next_run?('المرة الجاية: '+new Date(s.next_run*1000).toLocaleString('ar-EG')):'مفيش جدول شغال';
+  const sites=await api('/api/sites');
+  const names=Object.keys(sites||{});
+  $('#sites').innerHTML=names.length?names.map(n=>'<div class="el"><div><b>'+n+'</b><div class="u">'+sites[n].url+'</div></div><button class="alt" style="width:auto;padding:6px 10px" onclick="useSite(\\''+n+'\\')">استخدم</button></div>').join(''):'<div class="muted">لسه مفيش مواقع محفوظة</div>';
+}
+window.useSite=async n=>{
+  const sites=await api('/api/sites');
+  const s=sites[n];if(!s)return;
+  $('#url').value=s.url||'';$('#visitors').value=s.visitors||100;$('#duration').value=s.duration||60;
+  document.querySelector('nav button[data-t="test"]').click();
+};
+$('#csave').onclick=async()=>{
+  const weekly=[];
+  for(let i=0;i<7;i++)weekly.push({d:i,on:$('#wd_'+i).checked,time:$('#wt_'+i).value||'21:00',visitors:+$('#wv_'+i).value||100});
+  const j=await api('/api/schedule',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({weekly:weekly,url:$('#c_url').value.trim(),visitors:+$('#visitors').value||100,
+      duration:+$('#duration').value||60,tz_offset_min:-new Date().getTimezoneOffset()})});
+  loadSched();
+  $('#cinfo').textContent=j.ok?'اتحفظ':'حصلت مشكلة';
+};
+$('#savesite').onclick=async()=>{
+  const n=$('#site_name').value.trim();const u=$('#url').value.trim()||$('#c_url').value.trim();
+  if(!n||!u){alert('اكتب اسم الموقع واللينك');return;}
+  await api('/api/sites',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({name:n,url:u,visitors:+$('#visitors').value||100,duration:+$('#duration').value||60})});
+  $('#site_name').value='';loadSched();
+};
+loadHist();
+(async()=>{try{const s=await api('/api/status');
+  if(s.state==='running'){runId=s.id;$('#live').classList.remove('hide');$('#stop').classList.remove('hide');
+    $('#go').disabled=true;timer=setInterval(poll,800);paint(s);}}catch(e){}})();
+</script></body></html>"""
+
+
+REPORT_CSS = """
+*{box-sizing:border-box}
+body{margin:0;background:#eef2f4;color:#12232b;font-family:"Segoe UI",Tahoma,system-ui,sans-serif}
+.wrap{max-width:900px;margin:0 auto;padding:24px 16px 60px}
+h1{font-size:24px;margin:0 0 4px}
+.sub{color:#5b7078;font-size:13px;margin-bottom:16px;word-break:break-all}
+.card{background:#fff;border-radius:16px;padding:18px;margin-bottom:14px;box-shadow:0 2px 10px rgba(16,42,52,.07)}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+@media(max-width:700px){.stats{grid-template-columns:1fr 1fr}}
+.stat{background:#f6fafb;border-radius:12px;padding:12px}
+.stat b{display:block;font-size:21px;margin-top:3px;font-variant-numeric:tabular-nums}
+.stat span{font-size:12px;color:#5b7078}
+table{width:100%;border-collapse:collapse;font-size:14px}
+td,th{padding:7px 6px;border-bottom:1px solid #eef3f5;text-align:right}
+th{font-size:12px;color:#5b7078}
+h2{font-size:16px;margin:18px 0 8px}
+.err{color:#b91c1c;font-size:13px;word-break:break-all}
+.big{font-size:44px;font-weight:800}
+"""
+
+
 def render_report(s, prev=None):
-    bad = s["errors"] > 0 and s["errors"] > 0.02 * max(1, s["requests"])
-    verdict = ("الموقع استحمل: %s زائر دخلوا و%s طلب كله تمام، ومفيش أخطاء تقريبًا." % (fmt(s["visitors_done"]), fmt(s["requests"]))) if not bad else \
-              ("فيه %s خطأ من %s طلب. شوف قايمة الأخطاء تحت." % (fmt(s["errors"]), fmt(s["requests"])))
-    rows_pages = "".join('<tr><td dir="ltr" style="text-align:left">%s</td><td>%s</td></tr>' % (esc(p), fmt(n)) for p, n in s["top_pages"]) or '<tr><td colspan="2">—</td></tr>'
-    rows_codes = "".join("<tr><td>%s</td><td>%s</td></tr>" % (esc(c), fmt(n)) for c, n in sorted(s["codes"].items())) or '<tr><td colspan="2">—</td></tr>'
-    errs = "".join('<div class="err">%s — <span dir="ltr">%s</span></div>' % (esc(e["error"]), esc(e["url"])) for e in s["err_samples"]) or '<div style="color:#0f766e">مفيش أخطاء</div>'
-    when = time.strftime("%Y-%m-%d %H:%M", time.localtime())
+    bad = (s.get("errors") or 0) > 0.02 * max(1, s.get("requests") or 1)
+    score = s.get("score", 0)
+    verdict = ("الموقع استحمل: %s زائر دخلوا و%s طلب." % (fmt(s.get("visitors_done", 0)), fmt(s.get("requests", 0)))) \
+        if not bad else ("فيه %s خطأ من %s طلب." % (fmt(s.get("errors", 0)), fmt(s.get("requests", 0))))
+    rows_pages = "".join('<tr><td dir="ltr" style="text-align:left">%s</td><td>%s</td></tr>' % (esc(p.get("url")), ms(p.get("ms")))
+                         for p in (s.get("slowest_pages") or [])) or '<tr><td colspan="2">—</td></tr>'
+    hv = s.get("heaviest") or {}
+    heavy = ('<div class="muted" dir="ltr" style="text-align:left">%s</div><div>%.2f م.ب في %s</div>' %
+             (esc(hv.get("url", "")), (hv.get("bytes") or 0) / 1048576.0, ms(hv.get("ms")))) if hv.get("url") else "—"
+    errs = "".join('<div class="err">%s — <span dir="ltr">%s</span></div>' % (esc(e["error"]), esc(e["url"]))
+                   for e in (s.get("err_samples") or [])) or '<div style="color:#0f766e">مفيش أخطاء</div>'
     cmp_html = ""
     if prev:
-        d = s["slowest_ms"] - float(prev.get("slowest_ms") or 0)
-        col = "#b91c1c" if d > 80 else ("#0f766e" if d < -80 else "#5b7078")
-        cmp_html = ("<div class=\"card\"><h2>مقارنة بالمرة اللي قبلها</h2><table>"
-                    "<tr><th>الحاجة</th><th>اللي قبلها</th><th>المرة دي</th></tr>"
-                    "<tr><td>الزوار</td><td>%s</td><td>%s</td></tr>"
-                    "<tr><td>الطلبات</td><td>%s</td><td>%s</td></tr>"
-                    "<tr><td>أبطأ رد</td><td>%s</td><td>%s</td></tr>"
-                    "<tr><td>متوسط الرد</td><td>%s</td><td>%s</td></tr>"
-                    "<tr><td>الأخطاء</td><td>%s</td><td>%s</td></tr></table>"
-                    "<div class=\"sub\" style=\"margin-top:8px;color:%s\">أبطأ رد اتغير %+d م.ث</div></div>") % (
-            fmt(prev.get("visitors_done")), fmt(s["visitors_done"]), fmt(prev.get("requests")), fmt(s["requests"]),
-            ms(prev.get("slowest_ms")), ms(s["slowest_ms"]), ms(prev.get("avg_ms")), ms(s["avg_ms"]),
-            fmt(prev.get("errors")), fmt(s["errors"]), col, round(d))
-    return """<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>نتيجة اختبار الزوار</title>
-<style>%s</style></head><body><div class="wrap">
-<h1>نتيجة اختبار الزوار</h1>
-<div class="sub" dir="ltr">%s</div>
-<div class="card"><div class="verdict%s">%s</div>
-<div class="stats" style="margin-top:14px">
-<div class="stat"><span>زوار دخلوا</span><b>%s</b></div>
-<div class="stat"><span>طلبات</span><b>%s</b></div>
-<div class="stat"><span>صفحات اتفتحت</span><b>%s</b></div>
+        d = (s.get("avg_ms") or 0) - (prev.get("avg_ms") or 0)
+        cmp_html = '<div class="card">مقارنة باللي قبله: <b>%s%s م.ث</b> في متوسط الرد.</div>' % ("+" if d >= 0 else "", round(d, 1))
+    return """<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>تقرير زحمة</title>
+<style>%s</style><div class="wrap">
+<h1>تقرير زحمة</h1><div class="sub">%s</div>
+<div class="card"><div class="big">%s<span style="font-size:16px;color:#5b7078"> / ١٠٠</span></div>
+<div>%s</div></div>
+<div class="card"><div class="stats">
+<div class="stat"><span>الزوار</span><b>%s</b></div>
+<div class="stat"><span>الطلبات</span><b>%s</b></div>
 <div class="stat"><span>أخطاء</span><b>%s</b></div>
-<div class="stat"><span>أبطأ رد</span><b>%s</b></div>
 <div class="stat"><span>متوسط الرد</span><b>%s</b></div>
-<div class="stat"><span>95%% من الردود أقل من</span><b>%s</b></div>
-<div class="stat"><span>طلبات/ثانية</span><b>%s</b></div>
-</div>
-<div class="sub" style="margin:14px 0 0">مدة الاختبار %s ثانية • %s زائر مخطط • أقصى تزامن مسموح %s • %s ميجا اتحمّلوا • <span id="when" data-ts="%s">%s</span></div>
-<div class="sub" style="margin:6px 0 0">%s زائر كل ثانية في المتوسط • أقصى عدد كانوا في نفس اللحظة %s زائر</div>
-</div>
-<div class="card"><h2>أكتر الصفحات</h2><table>%s</table></div>
-<div class="card"><h2>ردود السيرفر</h2><table>%s</table><h2>الأخطاء</h2>%s</div>
+<div class="stat"><span>أبطأ رد</span><b>%s</b></div>
+<div class="stat"><span>٩٥٪ من الردود</span><b>%s</b></div>
+<div class="stat"><span>التحميل الكامل</span><b>%s</b></div>
+<div class="stat"><span>حجم التحميل</span><b>%.1f م.ب</b></div>
+</div></div>
 %s
-<script>(function(){var e=document.getElementById('when');var t=+(e.dataset.ts||0);if(t){e.textContent=new Date(t*1000).toLocaleString('ar-EG',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'});}})();</script>
-</div></body></html>""" % (REPORT_CSS, esc(s["url"]), " bad" if bad else "", verdict,
-                             fmt(s["visitors_done"]), fmt(s["requests"]), fmt(s["pages"]), fmt(s["errors"]),
-                             ms(s["slowest_ms"]), ms(s["avg_ms"]), ms(s["p95"]), s["rps"],
-                             s["elapsed"], fmt(s["visitors"]), fmt(s["concurrency"]),
-                             "%.1f" % (s["bytes"] / 1048576.0), s.get("ts", 0), when, s.get("arrival_rate", 0),
-                             fmt(s.get("visitors_peak", 0)), rows_pages, rows_codes, errs, cmp_html)
+<div class="card"><h2>أبطأ ٥ صفحات</h2><table>%s</table></div>
+<div class="card"><h2>أثقل ملف</h2>%s</div>
+<div class="card"><h2>أخطاء</h2>%s</div>
+<div class="card"><a href="/report/%s.pdf">تقرير PDF</a> • <a href="/api/history.csv">تصدير CSV</a> • <a href="/">رجوع</a></div>
+</div></html>""" % (REPORT_CSS, esc(s.get("url", "")), score, verdict,
+                   fmt(s.get("visitors_done", 0)), fmt(s.get("requests", 0)), fmt(s.get("errors", 0)),
+                   ms(s.get("avg_ms")), ms(s.get("slowest_ms")), ms(s.get("p95")), ms(s.get("full_avg_ms")),
+                   (s.get("bytes") or 0) / 1048576.0, cmp_html, rows_pages, heavy, errs, s.get("id"))
 
 
 KEY_PAGE = """<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>زحمة</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>زحمة</title>
 <style>body{margin:0;background:#0f1a20;color:#e8f1f4;font-family:"Segoe UI",Tahoma,sans-serif;
 display:flex;min-height:100vh;align-items:center;justify-content:center}
-.b{background:#16262e;padding:28px 22px;border-radius:18px;max-width:340px;text-align:center;
-box-shadow:0 10px 30px rgba(0,0,0,.35)}h1{margin:0 0 8px;font-size:22px}
-p{color:#9db4bd;font-size:14px;line-height:1.8;margin:0 0 16px}
-input{width:100%;padding:12px;border-radius:12px;border:1px solid #24404c;background:#0f1a20;
-color:#e8f1f4;font-size:15px;text-align:center;margin-bottom:10px}
-button{width:100%;padding:12px;border:0;border-radius:12px;background:#2C99D6;color:#04141c;
-font-weight:700;font-size:15px}</style>
-<div class="b"><h1>زحمة</h1><p>الأداة دي محتاجة المفتاح الخاص بيها. الصقه هنا وافتحها من أي جهاز.</p>
-<form method="get" action="/"><input name="k" placeholder="المفتاح" autocomplete="off">
-<button>افتح</button></form></div></html>"""
+.b{background:#16262e;padding:28px 22px;border-radius:18px;max-width:340px;text-align:center}
+h1{margin:0 0 8px;font-size:22px}p{color:#9db4bd;font-size:14px;line-height:1.8;margin:0 0 16px}
+input{width:100%;padding:12px;border-radius:12px;border:1px solid #24404c;background:#0f1a20;color:#e8f1f4;
+font-size:15px;text-align:center;margin-bottom:10px}
+button{width:100%;padding:12px;border:0;border-radius:12px;background:#2C99D6;color:#04141c;font-weight:700}</style>
+<div class="b"><h1>زحمة</h1><p>الأداة محتاجة المفتاح الخاص بيها.</p>
+<form method="get" action="/"><input name="k" placeholder="المفتاح" autocomplete="off"><button>افتح</button></form></div></html>"""
 
 
 class H(BaseHTTPRequestHandler):
@@ -968,23 +1541,22 @@ class H(BaseHTTPRequestHandler):
             return True
         return ("zk=" + ACCESS_KEY) in (self.headers.get("Cookie") or "")
 
-    def send_html(self, body, code=200):
-        b = body.encode("utf-8")
+    def send_bytes(self, b, ctype, code=200, extra=None):
         self.send_response(code)
         self._cookie()
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(b)))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(b)
 
+    def send_html(self, body, code=200):
+        self.send_bytes(body.encode("utf-8"), "text/html; charset=utf-8", code)
+
     def send_json(self, obj, code=200):
-        b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self._cookie()
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(b)))
-        self.end_headers()
-        self.wfile.write(b)
+        self.send_bytes(json.dumps(obj, ensure_ascii=False).encode("utf-8"),
+                        "application/json; charset=utf-8", code)
 
     def do_GET(self):
         p = urlsplit(self.path).path
@@ -992,9 +1564,9 @@ class H(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "version": VERSION})
             return
         if p == "/api/diag":
-            self.send_json({"hub": bool(HUB), "hub_len": len(HUB), "key_len": len(HUB_KEY),
-                            "access": bool(ACCESS_KEY), "put_err": _LAST_ERR["put"],
-                            "slots": sorted(_MEM.keys())})
+            self.send_json({"hub": bool(HUB), "key_len": len(HUB_KEY), "access": bool(ACCESS_KEY),
+                            "tg": bool(TG_TOKEN and TG_CHAT), "put_err": _LAST_ERR["put"],
+                            "get_err": _LAST_ERR["get"], "slots": sorted(_MEM.keys())})
             return
         if not self._key_ok():
             self.send_html(KEY_PAGE, 401)
@@ -1003,6 +1575,9 @@ class H(BaseHTTPRequestHandler):
             self.send_html(INDEX)
         elif p.startswith("/report/"):
             rid = p.split("/")[-1]
+            is_pdf = rid.endswith(".pdf")
+            if is_pdf:
+                rid = rid[:-4]
             r = RUNS.get(rid)
             h = load_json(HIST, [])
             if not isinstance(h, list):
@@ -1018,26 +1593,43 @@ class H(BaseHTTPRequestHandler):
                     break
             if snap is None:
                 self.send_html("<h3>مفيش نتيجة بالرقم ده</h3>", 404)
+            elif is_pdf:
+                data = pdf_report(snap, prev)
+                if not data:
+                    self.send_json({"error": "توليد PDF مش متاح"}, 500)
+                else:
+                    self.send_bytes(data, "application/pdf", 200,
+                                    {"Content-Disposition": "attachment; filename=zahma-%s.pdf" % rid})
             else:
                 self.send_html(render_report(snap, prev))
         elif p == "/api/status":
             r = CURRENT.get("run")
-            if not r:
-                self.send_json({"state": "idle"})
-            else:
-                self.send_json(r.snap())
+            self.send_json(r.snap() if r else {"state": "idle"})
         elif p == "/api/history":
             h = load_json(HIST, [])
             self.send_json({"items": h if isinstance(h, list) else []})
+        elif p == "/api/history.csv":
+            data = history_csv().encode("utf-8")
+            self.send_bytes(data, "text/csv; charset=utf-8", 200,
+                            {"Content-Disposition": "attachment; filename=zahma-history.csv"})
+        elif p == "/api/summary":
+            self.send_json(compare_last())
+        elif p == "/api/sites":
+            s = load_json(SITES, {})
+            self.send_json(s if isinstance(s, dict) else {})
         elif p == "/api/schedule":
             c = load_json(SCHED, dict(SCHED_DEFAULT))
             out = dict(SCHED_DEFAULT)
             out.update(c if isinstance(c, dict) else {})
             self.send_json(out)
+        elif p == "/api/measure":
+            u = (parse_qs(urlsplit(self.path).query).get("url") or [""])[0].strip()
+            if not u:
+                self.send_json({"error": "اكتب اللينك"}, 400)
+            else:
+                self.send_json(measure(u))
         elif p == "/favicon.ico":
-            self.send_response(204)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+            self.send_bytes(b"", "image/x-icon", 204)
         else:
             self.send_html("<h3>مش موجود</h3>", 404)
 
@@ -1048,33 +1640,60 @@ class H(BaseHTTPRequestHandler):
         if not self._key_ok():
             self.send_json({"error": "مفتاح غير صحيح"}, 401)
             return
+        try:
+            cfg = json.loads(raw.decode("utf-8") or "{}")
+        except Exception:
+            cfg = {}
         if p == "/api/start":
-            try:
-                cfg = json.loads(raw.decode("utf-8") or "{}")
-            except Exception:
-                cfg = {}
             cur = CURRENT.get("run")
             if cur and cur.state == "running":
                 self.send_json({"error": "فيه اختبار شغال دلوقتي - استنى يخلص أو وقفه"})
                 return
             self.send_json(start_run(cfg))
+        elif p == "/api/quick":
+            cur = CURRENT.get("run")
+            if cur and cur.state == "running":
+                self.send_json({"error": "فيه اختبار شغال دلوقتي"})
+                return
+            cfg2 = dict(cfg)
+            cfg2.update({"visitors": 50, "duration": 30})
+            self.send_json(start_run(cfg2))
         elif p == "/api/stop":
             cur = CURRENT.get("run")
             if cur:
                 cur.stop()
             self.send_json({"ok": True})
+        elif p == "/api/scan":
+            u = (cfg.get("url") or "").strip()
+            ok, msg = validate_url(u)
+            if not ok:
+                self.send_json({"error": msg})
+                return
+            if not u.startswith(("http://", "https://")):
+                u = "https://" + u
+            self.send_json(scan_site(u))
+        elif p == "/api/sites":
+            name = (cfg.get("name") or "").strip()[:40]
+            if not name:
+                self.send_json({"error": "اسم الموقع مطلوب"})
+                return
+            s = load_json(SITES, {})
+            if not isinstance(s, dict):
+                s = {}
+            s[name] = {"url": cfg.get("url", ""), "visitors": cfg.get("visitors", 100),
+                       "duration": cfg.get("duration", 60), "ts": int(time.time())}
+            save_json(SITES, s)
+            self.send_json({"ok": True, "sites": s})
         elif p == "/api/schedule":
-            try:
-                cfg = json.loads(raw.decode("utf-8") or "{}")
-            except Exception:
-                cfg = {}
             cur = load_json(SCHED, dict(SCHED_DEFAULT))
             if not isinstance(cur, dict):
                 cur = dict(SCHED_DEFAULT)
             for k in ("enabled", "days", "time", "url", "visitors", "duration", "concurrency",
-                      "tz_offset_min", "plan_enabled", "plan"):
+                      "tz_offset_min", "plan_enabled", "plan", "weekly", "kbps", "mix_devices", "clicks"):
                 if k in cfg:
                     cur[k] = cfg[k]
+            if cfg.get("weekly"):
+                cur["enabled"] = any(w.get("on") for w in cfg["weekly"] if isinstance(w, dict))
             cur["next_run"] = sched_next(cur, time.time()) if cur.get("enabled") else 0
             save_json(SCHED, cur)
             self.send_json({"ok": True, "next_run": cur["next_run"]})
@@ -1090,7 +1709,7 @@ def cli(args):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="أداة اختبار الزوار")
+    ap = argparse.ArgumentParser(description="زحمة")
     ap.add_argument("--port", type=int, default=int(os.environ.get("PORT") or 8080))
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--cli", action="store_true")
@@ -1109,13 +1728,11 @@ def main():
         srv = ThreadingHTTPServer((a.host, a.port), H)
     except OSError as e:
         print("مش قادر يفتح البورت %d: %s" % (a.port, e))
-        print("جرّب بورت تاني: python3 visitors.py --port 8081")
         return 1
     srv.daemon_threads = True
     threading.Thread(target=sched_loop, daemon=True).start()
     threading.Thread(target=keepalive_loop, daemon=True).start()
-    print("أداة اختبار الزوار شغالة على البورت %d" % a.port)
-    print("من Cloud Shell: Web Preview -> Change port -> %d" % a.port)
+    print("زحمة شغالة على البورت %d" % a.port)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
