@@ -14,7 +14,7 @@ from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urldefrag, urljoin, urlsplit
 
-VERSION = "2.1"
+VERSION = "2.2"
 
 DEVICES = [
     ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "كمبيوتر"),
@@ -647,7 +647,7 @@ SLOTS = {"history.json": "hist", "schedule.json": "sched", "sites.json": "sites"
 _MEM = {}
 _MEM_LOCK = threading.Lock()
 _LAST_ERR = {"put": "", "get": ""}
-UA_APP = "AuraZahma/2.1"
+UA_APP = "AuraZahma/2.2"
 
 
 def _slot(p):
@@ -1124,49 +1124,49 @@ INDEX = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Aura Zahma</title>
 <style>
 *{box-sizing:border-box}
-body{margin:0;background:#eef2f4;color:#12232b;font-family:"Segoe UI",Tahoma,system-ui,sans-serif;padding-bottom:40px}
-header{background:linear-gradient(135deg,#0f1a20,#1d3a47);color:#eaf4f7;padding:14px 16px;display:flex;align-items:center;gap:10px}
-header b{font-size:20px}
-header .sub{font-size:12px;color:#9db4bd;margin-inline-start:auto}
+body{margin:0;background:#1E1B18;color:#FFFFFF;font-family:"Segoe UI",Tahoma,system-ui,sans-serif;padding-bottom:40px}
+header{background:#1E1B18;color:#FFFFFF;padding:16px 16px 10px;display:flex;align-items:center;gap:10px;border-bottom:1px solid #2E2925}
+header b{font-size:20px;letter-spacing:.2px}
+header .sub{font-size:12px;color:#A8A29B;margin-inline-start:auto}
 .wrap{max-width:900px;margin:0 auto;padding:14px}
-nav{display:flex;gap:6px;overflow:auto;padding:10px 14px 0;max-width:900px;margin:0 auto}
-nav button{flex:0 0 auto;border:0;background:#dfe8ec;color:#12232b;padding:9px 14px;border-radius:12px;font-size:13.5px;font-weight:600}
-nav button.on{background:#2C99D6;color:#04141c}
-.card{background:#fff;border-radius:16px;padding:16px;margin-bottom:12px;box-shadow:0 2px 10px rgba(16,42,52,.07)}
-h2{font-size:15px;margin:0 0 10px;color:#3d5661}
-label{font-size:12.5px;color:#5b7078;display:block;margin:8px 0 4px}
-input,select{width:100%;padding:11px;border-radius:11px;border:1px solid #cfdde3;font-size:14.5px;background:#fbfdfe;color:#12232b}
+nav{display:flex;gap:6px;overflow:auto;padding:12px 14px 0;max-width:900px;margin:0 auto}
+nav button{flex:0 0 auto;border:1px solid #2E2925;background:#26221E;color:#FFFFFF;padding:9px 14px;border-radius:12px;font-size:13.5px;font-weight:600}
+nav button.on{background:#FFFFFF;color:#1E1B18;border-color:#FFFFFF}
+.card{background:#26221E;border:1px solid #2E2925;border-radius:16px;padding:16px;margin-bottom:12px}
+h2{font-size:15px;margin:0 0 10px;color:#FFFFFF}
+label{font-size:12.5px;color:#A8A29B;display:block;margin:8px 0 4px}
+input,select{width:100%;padding:11px;border-radius:11px;border:1px solid #3A342E;font-size:14.5px;background:#1E1B18;color:#FFFFFF}
 .row{display:flex;gap:10px;flex-wrap:wrap}
 .row>div{flex:1 1 120px}
-button.go{width:100%;padding:14px;border:0;border-radius:13px;background:#2C99D6;color:#04141c;font-weight:800;font-size:16px;margin-top:12px}
-button.alt{width:100%;padding:12px;border:0;border-radius:13px;background:#e7eef1;color:#12232b;font-weight:700;font-size:14px;margin-top:8px}
-button.stop{background:#EB2F33;color:#fff}
-.chk{display:flex;align-items:center;gap:8px;font-size:13.5px;margin-top:10px;color:#12232b}
-.chk input{width:auto}
+button.go{width:100%;padding:14px;border:0;border-radius:13px;background:#D8382A;color:#FFFFFF;font-weight:800;font-size:16px;margin-top:12px}
+button.alt{width:100%;padding:12px;border:1px solid #3A342E;border-radius:13px;background:#1E1B18;color:#FFFFFF;font-weight:700;font-size:14px;margin-top:8px}
+button.stop{background:#1E1B18;color:#FFFFFF;border:1px solid #FFFFFF}
+.chk{display:flex;align-items:center;gap:8px;font-size:13.5px;margin-top:10px;color:#FFFFFF}
+.chk input{width:auto;accent-color:#D8382A}
 .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
 @media(max-width:620px){.stats{grid-template-columns:1fr 1fr}}
-.stat{background:#f6fafb;border-radius:12px;padding:10px}
-.stat span{font-size:11.5px;color:#5b7078;display:block}
-.stat b{font-size:19px;font-variant-numeric:tabular-nums}
+.stat{background:#1E1B18;border:1px solid #2E2925;border-radius:12px;padding:10px}
+.stat span{font-size:11.5px;color:#A8A29B;display:block}
+.stat b{font-size:19px;font-variant-numeric:tabular-nums;color:#FFFFFF}
 .score{display:flex;align-items:center;gap:14px;margin-bottom:12px}
-.ring{width:78px;height:78px;border-radius:50%;display:grid;place-items:center;font-size:24px;font-weight:800;color:#0f1a20;background:conic-gradient(#0f766e var(--p),#e2ecef 0)}
-.ring i{width:62px;height:62px;background:#fff;border-radius:50%;display:grid;place-items:center;font-style:normal}
+.ring{width:78px;height:78px;border-radius:50%;display:grid;place-items:center;font-size:24px;font-weight:800;color:#FFFFFF;background:conic-gradient(#FFFFFF var(--p),#3A342E 0)}
+.ring i{width:62px;height:62px;background:#26221E;border-radius:50%;display:grid;place-items:center;font-style:normal}
 .chart{display:flex;align-items:flex-end;gap:2px;height:60px;margin-top:8px}
-.chart div{flex:1;background:#2C99D6;border-radius:2px;min-height:1px}
+.chart div{flex:1;background:#FFFFFF;border-radius:2px;min-height:1px;opacity:.85}
 table{width:100%;border-collapse:collapse;font-size:13px}
-td,th{padding:7px 5px;border-bottom:1px solid #eef3f5;text-align:right}
-th{font-size:11.5px;color:#5b7078}
-.err{color:#b91c1c;font-size:12.5px;word-break:break-all}
-.pill{display:inline-block;background:#e7f6f3;color:#0f766e;border-radius:8px;padding:2px 8px;font-size:11.5px}
-.pill.bad{background:#fdecec;color:#b91c1c}
-.muted{color:#5b7078;font-size:12.5px}
-.el{display:flex;gap:8px;align-items:flex-start;padding:8px 0;border-bottom:1px solid #eef3f5;font-size:13px}
-.el input{margin-top:3px}
-.el .u{color:#5b7078;font-size:11.5px;word-break:break-all;direction:ltr;text-align:left}
+td,th{padding:7px 5px;border-bottom:1px solid #2E2925;text-align:right;color:#FFFFFF}
+th{font-size:11.5px;color:#A8A29B}
+.err{color:#D8382A;font-size:12.5px;word-break:break-all}
+.pill{display:inline-block;border:1px solid #FFFFFF;color:#FFFFFF;border-radius:8px;padding:2px 8px;font-size:11.5px}
+.pill.bad{border-color:#D8382A;color:#D8382A}
+.muted{color:#A8A29B;font-size:12.5px}
+.el{display:flex;gap:8px;align-items:flex-start;padding:8px 0;border-bottom:1px solid #2E2925;font-size:13px}
+.el input{margin-top:3px;accent-color:#D8382A}
+.el .u{color:#A8A29B;font-size:11.5px;word-break:break-all;direction:ltr;text-align:left}
 .hide{display:none}
-a.lnk{color:#0f766e;font-size:13px;margin-inline-end:12px;text-decoration:none;font-weight:600}
+a.lnk{color:#FFFFFF;font-size:13px;margin-inline-end:12px;text-decoration:underline;font-weight:600}
 </style></head><body>
-<header><b>Aura Zahma</b><span class="sub" id="hdr">اختبار تحمّل + قياس</span></header>
+<header><span style="width:26px;height:26px;border-radius:7px;background:#1E1B18;border:1px solid #3A342E;display:inline-grid;place-items:center"><span style="width:7px;height:7px;border-radius:50%;background:#D8382A;display:block"></span></span><b>Aura Zahma</b><span class="sub" id="hdr">اختبار تحمّل + قياس</span></header>
 <nav>
 <button class="on" data-t="test">اختبار</button>
 <button data-t="measure">قياس لينك</button>
