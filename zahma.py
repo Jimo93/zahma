@@ -1244,6 +1244,8 @@ a.lnk{color:#FFFFFF;font-size:13px;margin-inline-end:12px;text-decoration:underl
 .hrow{display:flex;align-items:center;gap:8px;padding:10px 0;border-bottom:1px solid #2E2925;font-size:12.5px;flex-wrap:wrap}
 .hrow .d{flex:1 1 110px;min-width:0;overflow-wrap:anywhere}
 .hrow .n{color:#A8A29B;white-space:nowrap}
+table.cmp{width:100%;border-collapse:collapse;font-size:12.5px}
+table.cmp td,table.cmp th{white-space:normal;overflow-wrap:anywhere;padding:7px 4px}
 .badge{min-width:34px;text-align:center;border:1px solid #FFFFFF;border-radius:9px;padding:2px 7px;font-weight:700;font-size:12px}
 .badge.bad{border-color:#D8382A;color:#D8382A}
 @media(max-width:520px){.stats{grid-template-columns:1fr 1fr}.hrow{font-size:12px}}
@@ -1503,6 +1505,7 @@ async function loadHist(){
     const bad=(r.score!==undefined&&r.score<70)?' bad':'';
     h+='<div class="hrow">'+
        '<span class="badge'+bad+'">'+sc+'</span>'+
+       (r.passed===false?'<span class="pill bad">فشل</span>':'')+
        '<span class="d">'+d+'</span>'+
        '<span class="n">متوسط '+ms(r.avg_ms)+'</span>'+
        '<span class="n">أخطاء '+fmt(r.errors)+'</span>'+
@@ -1535,6 +1538,7 @@ async function loadHist(){
   $('#ca').innerHTML=opts;$('#cb').innerHTML=opts;
   if((j.items||[]).length>1){$('#ca').selectedIndex=1;$('#cb').selectedIndex=0;}
 }
+const esc=s=>String(s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 window.cmpRun=async()=>{
   const j=await api('/api/history');
   const all=j.items||[];
@@ -1546,8 +1550,12 @@ window.cmpRun=async()=>{
               ['متوسط الرد',sa.avg_ms,sb.avg_ms,0],['أبطأ ٥٪',sa.p95,sb.p95,0],
               ['التحميل الكامل',sa.full_avg_ms,sb.full_avg_ms,0],
               ['نسبة الأخطاء',sa.err_pct,sb.err_pct,0],['طلبات/ث',sa.rps,sb.rps,1]];
-  const fmtv=(n,v)=>n==='نسبة الأخطاء'?(Number(v||0).toFixed(1)+'%'):(plain.indexOf(n)>=0?String(v||0):ms(v));
-  let h='<div class="tbl"><table><tr><th>البند</th><th>الأول</th><th>التاني</th><th>الفرق</th></tr>';
+  const fmtv=(n,v)=>n==='نسبة الأخطاء'?(Number(v||0).toFixed(1)+'%'):((v===0||v===null||v===undefined)?'—':(plain.indexOf(n)>=0?String(v):ms(v)));
+  const same=A.url===B.url;
+  let h='<div class="muted" style="margin:10px 0 4px;word-break:break-all" dir="ltr">'+esc(A.url)+'</div>';
+  h+='<div class="muted" style="margin-bottom:8px;word-break:break-all" dir="ltr">'+esc(B.url)+'</div>';
+  if(!same)h+='<div class="pill bad" style="margin-bottom:8px">الموقعين مختلفين — المقارنة بينهم مش عادلة</div>';
+  h+='<table class="cmp"><tr><th>البند</th><th>الأول</th><th>التاني</th><th>الفرق</th></tr>';
   rows.forEach(r=>{
     const n=r[0],a=Number(r[1]||0),b=Number(r[2]||0),hb=r[3],d=b-a;
     const good=hb?d>0:d<0;
